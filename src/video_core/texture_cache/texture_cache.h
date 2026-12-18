@@ -3,7 +3,11 @@
 
 #pragma once
 
+#include <filesystem>
 #include <mutex>
+#include <source_location>
+#include <utility>
+#include <vector>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 
@@ -30,6 +34,10 @@ namespace VideoCore {
 
 class BufferCache;
 class PageManager;
+
+/// Notes a GPU-side memory copy, or an unmap, fill or copy-back of a range, for the texture
+/// capture's list.
+void NoteGpuCopy(VAddr dst, VAddr src, u64 bytes, u32 detail);
 
 class TextureCache {
     static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 1_GB + 512_MB;
@@ -117,6 +125,26 @@ public:
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
 
+    /// Single-pixel render targets that stay on the GPU (SHADPS4_PIXEL_READBACKS=gpu): they are
+    /// not copied back to guest memory; instead the buffer cache copies them on the GPU into any
+    /// buffer that reads their memory. Called on the GPU thread only.
+    struct GpuPixel {
+        VAddr address;
+        u32 bytes;
+        ImageId image_id; ///< the image last rendered at this address (invalid once deleted)
+    };
+    bool HasGpuPixels() const {
+        return !gpu_pixels.empty();
+    }
+    template <typename Func>
+    void ForEachGpuPixel(VAddr address, u64 size, Func&& func) {
+        for (auto& pixel : gpu_pixels) {
+            if (pixel.address < address + size && address < pixel.address + pixel.bytes) {
+                func(pixel);
+            }
+        }
+    }
+
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
 
@@ -125,6 +153,12 @@ public:
 
     /// Retrieves an image view with the properties of the specified image id.
     [[nodiscard]] ImageView& FindTexture(ImageId image_id, const ImageDesc& desc);
+
+    /// Diagnostic (Farpoint, the green world): writes the image as the graphics card holds it to
+    /// <stem>.gpu.bin, appending its layout to <stem>.txt. Waits for the GPU. For an RGBA16F
+    /// image with levels, returns the share of level-1 texels whose green is at least 9000 while
+    /// red is below 1 (the value UE4 clears its scratch cubes to); otherwise -1.
+    float DumpGpuImage(ImageId image_id, const std::filesystem::path& stem);
 
     /// Retrieves the render target with specified properties
     [[nodiscard]] ImageView& FindRenderTarget(ImageId image_id, const ImageDesc& desc);
@@ -317,7 +351,12 @@ private:
     Common::UniqueFunction<void> QueueImageDownload(ImageId image_id, bool deferred, u64& bytes);
 
     /// Register image in the page table
-    void RegisterImage(ImageId image);
+    void RegisterImage(ImageId image,
+                       std::source_location where = std::source_location::current());
+
+    /// Pacing probe: a 1x1 render target address seen in ProcessDownloadImages was registered or
+    /// freed (where = the texture cache line that did it).
+    void NoteImageEvent(bool registered, ImageId image_id, u32 line);
 
     /// Unregister image from the page table
     void UnregisterImage(ImageId image);
@@ -341,7 +380,9 @@ private:
     }
 
     /// Removes image from the cache and schedules it for deletion.
-    void FreeImage(ImageId image_id) {
+    void FreeImage(ImageId image_id,
+                   std::source_location where = std::source_location::current()) {
+        NoteImageEvent(false, image_id, where.line());
         {
             std::scoped_lock lk{slot_images[image_id].mutex};
             UntrackImage(image_id);
@@ -368,6 +409,9 @@ private:
     TileManager tile_manager;
     absl::flat_hash_map<u64, SamplerId> samplers;
     absl::flat_hash_set<ImageId> download_images;
+    std::vector<GpuPixel> gpu_pixels;
+    std::vector<VAddr> watched_pixels; ///< 1x1 render targets read back (pacing probe)
+    absl::flat_hash_map<VAddr, u32> pixel_copies; ///< readbacks made per 1x1 render target
     u64 total_used_memory = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;

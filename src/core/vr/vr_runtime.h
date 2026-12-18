@@ -16,6 +16,11 @@
 
 namespace Core::Vr {
 
+/// How far (metres) every tracked position is lowered at the moment, for crouching from the
+/// controller: the headset, the gun and the hands all go down together, as when the player
+/// ducks. Set by the VR host, used where host positions become tracker positions.
+inline std::atomic<float> g_crouch_drop{0.0f};
+
 struct Vec3 {
     float x{};
     float y{};
@@ -191,6 +196,9 @@ public:
     /// along. The title is told nothing: to it the player has turned. A reset of the view
     /// faces them straight ahead again. (SHADPS4_VR_TURN=<degrees> is the step: 30, 0 for none.)
     void TurnView(int steps);
+    /// TurnView by `right` radians (to the left if negative) at once, for turning smoothly a
+    /// little every frame: no blend from the seat before, and nothing logged.
+    void TurnViewBy(float right);
     /// For a host whose poses are counted from the seat already (scripted tests): the seat is
     /// the origin of its space and stays there until RecenterSeat is called.
     void FixSeat();
@@ -379,5 +387,10 @@ private:
     std::function<void(const PresentedFrame&)> frame_listener;
     u32 frame_counter{};
 };
+
+/// Whether the headset shows the emulator's own menu (the smooth turning speed, Insert): the
+/// keys it is worked with are then kept from the title.
+bool MenuOpen();
+void SetMenuOpen(bool open);
 
 } // namespace Core::Vr

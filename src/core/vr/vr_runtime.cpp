@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -258,7 +259,8 @@ Vec3 Runtime::PositionToTracker(const Vec3& host) const {
     const Vec3 seated = Rotate(Conjugate(seat_yaw), {host.x - seat_position.x,
                                                      host.y - seat_position.y,
                                                      host.z - seat_position.z});
-    return {seated.x + config.origin_offset.x, seated.y + config.origin_offset.y,
+    return {seated.x + config.origin_offset.x,
+            seated.y + config.origin_offset.y - g_crouch_drop.load(std::memory_order_relaxed),
             seated.z + config.origin_offset.z};
 }
 
@@ -385,6 +387,53 @@ void Runtime::TurnView(int steps) {
              head.pose.position.z, view_turn * 57.29578f);
 }
 
+void Runtime::TurnViewBy(float right) {
+    if (right == 0.0f || !std::isfinite(right)) {
+        return;
+    }
+    std::scoped_lock lock{mutex};
+    if (!seat_valid || !host_head.tracked) {
+        return;
+    }
+    // As TurnView, but the seat before is turned along with it: a recentre's blend that is
+    // under way goes on from where it would have been, and there is no blend of its own.
+    const float left = -right;
+    const Quat turn = FromAxisAngle({0.0f, 1.0f, 0.0f}, left);
+    const Quat seat_turn = Conjugate(turn);
+    const Vec3& at = host_head.pose.position;
+    const auto turn_seat = [&](Vec3& position, Quat& yaw) {
+        const Vec3 from_seat =
+            Rotate(seat_turn, {at.x - position.x, at.y - position.y, at.z - position.z});
+        position = {at.x - from_seat.x, at.y - from_seat.y, at.z - from_seat.z};
+        yaw = Normalize(Multiply(seat_turn, yaw));
+    };
+    turn_seat(seat_position, seat_yaw);
+    turn_seat(previous_seat_position, previous_seat_yaw);
+    view_turn += left;
+    PlaceHead();
+    if (pad_attitude_valid) {
+        pad_attitude = Normalize(Multiply(turn, pad_attitude));
+    }
+    if (!pad_position_tracked) {
+        pad.pose.orientation =
+            pad_attitude_valid ? pad_attitude : Normalize(Multiply(turn, pad.pose.orientation));
+        ++pad.sequence;
+    }
+    pad_seen_offset = Rotate(turn, pad_seen_offset);
+}
+
+namespace {
+std::atomic<bool> g_menu_open{false};
+} // namespace
+
+bool MenuOpen() {
+    return g_menu_open.load(std::memory_order_relaxed);
+}
+
+void SetMenuOpen(bool open) {
+    g_menu_open.store(open, std::memory_order_relaxed);
+}
+
 void Runtime::RequestRecenter() {
     RecenterSeat();
     // What the console sends a title when the player asks for the view to be reset: the
@@ -443,10 +492,33 @@ void Runtime::UpdatePad(const DeviceState& host_state) {
     pad_host_pose_time = std::chrono::steady_clock::now();
 }
 
+// SHADPS4_XR_LOST_CONTROLLER=glide restores the older behaviour for a tracked controller that
+// stops being tracked (asleep, or the headset's own menu open): gliding to an assumed place
+// that follows the head. By default it now stays exactly where and how it was last tracked,
+// reported as still. A pose that keeps changing while nothing tracks it reached different
+// parts of a title at different moments (in Farpoint the gun's ammunition display wandered
+// off the gun).
+static bool HoldLostPad() {
+    static const bool hold = [] {
+        const char* value = std::getenv("SHADPS4_XR_LOST_CONTROLLER");
+        return !(value != nullptr && std::string_view{value} == "glide");
+    }();
+    return hold;
+}
+static DeviceState g_held_pad;
+static bool g_held_pad_valid = false;
+
 void Runtime::ReleasePad() {
     std::scoped_lock lock{mutex};
     if (!pad_position_tracked) {
         return;
+    }
+    if (HoldLostPad()) {
+        g_held_pad = pad;
+        g_held_pad.linear_velocity = {};
+        g_held_pad.angular_velocity = {};
+        g_held_pad_valid = true;
+        LOG_INFO(Core_Vr, "The tracked controller is lost: held where it was");
     }
     pad_position_tracked = false;
     // From where it was, it glides to where it is assumed to be; it points the way its own
@@ -863,6 +935,25 @@ Fov Runtime::TitleFov() {
         base.tan_out = base.tan_in = std::max(base.tan_out, base.tan_in);
         base.tan_top = base.tan_bottom = std::max(base.tan_top, base.tan_bottom);
     }
+    // SHADPS4_VR_FOV_INNER=<percent, 50 to 100>: each eye's view toward the nose is made at
+    // least this much of its view toward the temple, and up and down are left as the headset
+    // has them. (Some titles decide what to leave out from a view as wide to both sides as
+    // the mean of the two, and so leave out things near the outer edge. At 100 the eye's view
+    // is the same to both sides, as with SHADPS4_VR_FOV_SYMMETRIC, but only sideways.)
+    static const float inner_share = [] {
+        const char* value = std::getenv("SHADPS4_VR_FOV_INNER");
+        const float percent = value ? static_cast<float>(std::atof(value)) : 0.0f;
+        return percent >= 50.0f && percent <= 100.0f ? percent / 100.0f : 0.0f;
+    }();
+    if (inner_share > 0.0f && !config.fov_symmetric) {
+        const float before = base.tan_in;
+        base.tan_in = std::max(base.tan_in, base.tan_out * inner_share);
+        LOG_INFO(Core_Vr,
+                 "Each eye's view toward the nose is widened from {:.1f} to {:.1f} degrees "
+                 "({:.0f}% of its {:.1f} toward the temple)",
+                 Degrees(before), Degrees(base.tan_in), inner_share * 100.0f,
+                 Degrees(base.tan_out));
+    }
     const Fov fov{base.tan_out * scale, base.tan_in * scale, base.tan_top * scale,
                   base.tan_bottom * scale};
     {
@@ -1000,6 +1091,12 @@ DeviceState Runtime::GetPad() {
     std::scoped_lock lock{mutex};
     if (pad.sequence != 0 && pad_position_tracked) {
         return pad;
+    }
+    if (g_held_pad_valid && HoldLostPad()) {
+        DeviceState held = g_held_pad;
+        held.sequence = pad.sequence;
+        held.tracked = true;
+        return held;
     }
 
     // Nothing locates the controller, so hold it at a fixed reach. Hanging it off the head

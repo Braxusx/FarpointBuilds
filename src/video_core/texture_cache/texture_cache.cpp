@@ -1,9 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <bit>
 #include <limits>
+#include <mutex>
+#include <vector>
 #include <cstdlib>
+#include <cstring>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <chrono>
 #include <filesystem>
@@ -13,6 +19,7 @@
 #endif
 #include <xxhash.h>
 
+#include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -30,72 +37,177 @@
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 
+namespace Common {
+// Farpoint, Ctrl+Shift+L: textures read at their largest copy only, to tell whether a fault
+// lives in the smaller copies a texture carries for distance.
+std::atomic<int> g_full_size_textures{0}; // 0 off; 1 largest copy only; 2 no bias only;
+                                          // 3 16x anisotropic filtering everywhere
+// Farpoint, DLSS upscaling: added to the level bias of the samplers with anisotropic filtering
+// (the game's world and lightmap textures), log2(render width / output width), so textures keep
+// the detail of the output size while the scene is drawn smaller.
+std::atomic<float> g_upscale_lod_bias{0.0f};
+// Ctrl+Shift+V: one class of textures is shown at its largest level only (see FindTexture).
+std::atomic<int> g_top_level_class{0};
+// Ctrl+Shift+X: write out the textures the next two seconds of draws read.
+std::atomic<u32> g_texture_capture_requests{0};
+// Ctrl+Shift+U: every texture is read again from the title's memory the next time it is used.
+std::atomic<u32> g_texture_refresh_requests{0};
+// Farpoint (the green world): addresses of layered images with levels that draws or dispatches
+// wrote (filled in vk_rasterizer.cpp). A texture capture also writes these images out as the
+// graphics card holds them, sampled or not, so the scratch cubes of a sky capture can be read.
+std::mutex g_probe_written_mutex;
+std::set<VAddr> g_probe_written;
+} // namespace Common
+
 namespace VideoCore {
 
 static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
-static void CaptureSampledTexture(const Image& image) {
+namespace {
+// The GPU-side memory copies the title asks for (Farpoint moves a texture's smaller levels to
+// its replacement this way), kept so that a texture capture can list the recent ones.
+struct GpuCopyNote {
+    u64 ms;
+    VAddr dst;
+    VAddr src;
+    u64 bytes;
+    u32 detail;
+};
+std::mutex g_gpu_copy_mutex;
+std::vector<GpuCopyNote> g_gpu_copies;
+size_t g_gpu_copy_next = 0;
+constexpr size_t MaxGpuCopies = 1 << 18;
+} // namespace
+
+void NoteGpuCopy(VAddr dst, VAddr src, u64 bytes, u32 detail) {
 #ifdef _WIN32
-    static const bool enabled = std::getenv("SHADPS4_TEXTURE_SOURCE_CAPTURE") != nullptr;
-    if (!enabled || !image.info.props.is_block) {
-        return;
+    const GpuCopyNote note{GetTickCount64(), dst, src, bytes, detail};
+    std::scoped_lock lock{g_gpu_copy_mutex};
+    if (g_gpu_copies.size() < MaxGpuCopies) {
+        g_gpu_copies.push_back(note);
+    } else {
+        g_gpu_copies[g_gpu_copy_next] = note;
+        g_gpu_copy_next = (g_gpu_copy_next + 1) % MaxGpuCopies;
     }
+#endif
+}
+
+// The folder of the texture capture in progress, and a count of captures started (GPU thread).
+static std::filesystem::path g_capture_directory;
+static u32 g_capture_serial = 0;
+
+/// Returns where the texture was written (without extension), or nothing when it was not.
+static std::filesystem::path CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
+                                                   BufferCache& buffer_cache) {
+#ifdef _WIN32
+    // Asked for with Ctrl+Shift+X in Farpoint, or (with SHADPS4_TEXTURE_SOURCE_CAPTURE set) by
+    // creating the file user/capture-texture-sources. For two seconds every texture with
+    // smaller copies that a draw reads is written out as the title's memory holds it, with a
+    // text file describing it, so that its copies can be compared with one another.
+    static const bool by_file = std::getenv("SHADPS4_TEXTURE_SOURCE_CAPTURE") != nullptr;
+    static u32 requests_seen = 0;
     static std::chrono::steady_clock::time_point next_poll{}, deadline{};
     static std::filesystem::path directory;
     static std::set<std::tuple<VAddr, u32, u32>> seen;
     static u64 total_bytes = 0;
     const auto now = std::chrono::steady_clock::now();
-    if (now >= next_poll) {
+    const u32 requests = Common::g_texture_capture_requests.load(std::memory_order_relaxed);
+    bool start = requests != requests_seen;
+    requests_seen = requests;
+    if (by_file && now >= next_poll) {
         next_poll = now + std::chrono::seconds(1);
         std::error_code ec;
-        if (std::filesystem::remove("user/capture-texture-sources", ec)) {
-            directory = std::filesystem::path("user/captures") /
-                        fmt::format("texture-sources-{}", GetTickCount64());
-            std::filesystem::create_directories(directory, ec);
-            if (ec) {
-                return;
-            }
-            seen.clear();
-            total_bytes = 0;
-            deadline = now + std::chrono::seconds(2);
-            LOG_INFO(Render_Vulkan, "Texture source capture: {}", directory.string());
+        start |= std::filesystem::remove("user/capture-texture-sources", ec);
+    }
+    if (start) {
+        std::error_code ec;
+        directory = std::filesystem::path("user/captures") /
+                    fmt::format("texture-sources-{}", GetTickCount64());
+        std::filesystem::create_directories(directory, ec);
+        if (ec) {
+            LOG_WARNING(Render_Vulkan, "Texture source capture: cannot make {}",
+                        directory.string());
+            return {};
+        }
+        seen.clear();
+        total_bytes = 0;
+        deadline = now + std::chrono::seconds(2);
+        LOG_INFO(Render_Vulkan, "Texture source capture: {}", directory.string());
+        g_capture_directory = directory;
+        ++g_capture_serial;
+        // Oldest first. Copies: detail bit 0 = copied on the GPU side (else in memory), bit 1 =
+        // the source was GPU-written, bit 2 = the destination was, bit 3 = a texture sits at
+        // the source. Other events: 16 = range unmapped, 32 = range filled, 64 = GPU-written
+        // data of a range copied back to memory.
+        std::scoped_lock lock{g_gpu_copy_mutex};
+        std::ofstream copies(directory / "gpu-copies.txt");
+        copies << fmt::format("now={} count={}\n", GetTickCount64(), g_gpu_copies.size());
+        for (size_t i = 0; i < g_gpu_copies.size(); ++i) {
+            const auto& note = g_gpu_copies[(g_gpu_copy_next + i) % g_gpu_copies.size()];
+            copies << fmt::format("{} dst={:x} src={:x} bytes={} detail={}\n", note.ms, note.dst,
+                                  note.src, note.bytes, note.detail);
         }
     }
     const auto& info = image.info;
-    if (now >= deadline || seen.size() >= 128 || info.guest_size == 0 ||
-        info.guest_size > 16_MB) {
-        return;
+    if (now >= deadline || seen.size() >= 1024 || info.guest_size == 0 ||
+        info.guest_size > 96_MB || info.resources.levels < 2) {
+        return {};
     }
     const auto key = std::make_tuple(info.guest_address, info.guest_size,
-                                   static_cast<u32>(info.pixel_format));
-    if (total_bytes + info.guest_size > 256_MB || !seen.insert(key).second) {
-        return;
+                                     static_cast<u32>(info.pixel_format));
+    if (total_bytes + 2 * u64(info.guest_size) > 3072_MB || !seen.insert(key).second) {
+        return {};
     }
+    // Where the GPU side holds newer data than memory (a GPU copy landed there), an upload
+    // reads that instead: bring it to memory first, so that the file shows what an upload sees.
+    u32 gpu_written_mips = 0;
+    for (u32 m = 0; m < info.resources.levels; ++m) {
+        const auto& mip = info.mips_layout[m];
+        if (mip.size != 0 &&
+            buffer_cache.IsRegionGpuModified(info.guest_address + mip.offset, mip.size)) {
+            gpu_written_mips |= 1u << m;
+        }
+    }
+    const bool gpu_written = buffer_cache.IsRegionGpuModified(info.guest_address, info.guest_size);
+    if (gpu_written) {
+        buffer_cache.ReadMemory(info.guest_address, info.guest_size, false, true);
+    }
+    // The same read an upload makes: pages the title has not mapped come back as zeros.
     std::vector<u8> bytes(info.guest_size);
-    SIZE_T copied = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(info.guest_address),
-                           bytes.data(), bytes.size(), &copied) || copied != bytes.size()) {
-        LOG_WARNING(Render_Vulkan, "Texture source unreadable: {:#x}", info.guest_address);
-        return;
-    }
-    total_bytes += bytes.size();
-    const auto stem = fmt::format("{:x}_{}", info.guest_address,
-                                  static_cast<u32>(info.pixel_format));
+    Core::Memory::Instance()->CopySparseMemory(info.guest_address, bytes.data(), bytes.size());
+    total_bytes += 2 * bytes.size();
+    const auto stem =
+        fmt::format("{:x}_{}", info.guest_address, static_cast<u32>(info.pixel_format));
     std::ofstream data(directory / (stem + ".bin"), std::ios::binary);
     data.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::ofstream meta(directory / (stem + ".txt"));
-    meta << fmt::format("format={} width={} height={} depth={} pitch={} bits={} levels={} layers={} tile={} bank={} alt={} gpu_modified={}\n",
-                        vk::to_string(info.pixel_format), info.size.width, info.size.height,
-                        info.size.depth, info.pitch, info.num_bits, info.resources.levels,
-                        info.resources.layers, static_cast<u32>(info.tile_mode), info.bank_swizzle,
-                        info.alt_tile, True(image.flags & ImageFlagBits::GpuModified));
+    meta << fmt::format(
+        "format={} width={} height={} depth={} pitch={} bits={} levels={} layers={} tile={} "
+        "bank={} alt={} block={} tiled={} micro_tiled_mips={} flags={:#x} size={}\n",
+        vk::to_string(info.pixel_format), info.size.width, info.size.height, info.size.depth,
+        info.pitch, info.num_bits, info.resources.levels, info.resources.layers,
+        static_cast<u32>(info.tile_mode), info.bank_swizzle, info.alt_tile,
+        u32(info.props.is_block), u32(info.props.is_tiled), info.micro_tiled_mips,
+        static_cast<u32>(image.flags), info.guest_size);
+    meta << fmt::format("view base_level={} levels={} base_layer={} layers={} min_lod={} "
+                        "gpu_written={} gpu_written_mips={:#x}\n",
+                        view.range.base.level, view.range.extent.levels, view.range.base.layer,
+                        view.range.extent.layers, view.min_lod, u32(gpu_written),
+                        gpu_written_mips);
     for (u32 m = 0; m < info.resources.levels; ++m) {
         const auto& mip = info.mips_layout[m];
         meta << fmt::format("mip={} offset={} size={} pitch={} height={}\n", m, mip.offset,
                             mip.size, mip.pitch, mip.height);
     }
+    if (seen.size() == 1024) {
+        LOG_INFO(Render_Vulkan, "Texture source capture: 1024 textures reached, {} MiB",
+                 total_bytes >> 20);
+    }
+    return directory / stem;
+#else
+    return {};
 #endif
 }
 
@@ -153,6 +265,48 @@ void TextureCache::ProcessDownloadImages() {
         return value == nullptr || value[0] != '0';
     }();
     static const bool timing = std::getenv("SHADPS4_GPU_WAIT_TIMING") != nullptr;
+    // Single-pixel render targets (Farpoint reads one back every frame: a 1x1 64-bit target).
+    // SHADPS4_PIXEL_READBACKS chooses what happens to them:
+    //   wait  - copied back while the GPU thread waits for the GPU (the original behaviour)
+    //   async - copied back without waiting; lands on the scheduler's priority thread later
+    //           (tested 4 Dec: picture washed out and the headset stuttered, so not usable)
+    //   skip  - not copied back at all (tested 4 Dec: the same; something reads the copy)
+    //   gpu   - not copied back; buffers that read its memory get it copied in on the GPU
+    //           (the 4 Dec read watch saw no CPU access: the reader is a draw's read-only
+    //           buffer, filled from guest memory by BufferCache::ObtainBuffer)
+    //           (tested 4 Dec, patches 08-10: the image is freed and re-created between
+    //           being rendered and being read, so most reads find nothing to copy from)
+    // 4 Dec, patches 12-13: nothing reads the copy (no CPU access through any mapping, no RAM
+    // upload covers it). The waiting copy only mattered because its GPU wait made the next
+    // end-of-pipe fence honest; liverpool.cpp now does that itself (SHADPS4_HONEST_EOP).
+    // (tested 4 Dec, patch 14: still washed out, so it is not the end-of-pipe fence either)
+    //   finish  - not copied, but the GPU thread still waits for the GPU at this point
+    //   nowrite - copied and waited for, but the copy is never written to guest memory
+    //           (both tested 4 Dec: washed out, so the written data matters)
+    //   repeat  - the first copies of each target are made as usual; a target that keeps
+    //             being read back (Farpoint: one, every frame) is no longer copied, unless the
+    //             emulator is seen uploading its memory for the GPU. The 4 Dec traces showed
+    //             that the data that matters belongs to 1x1 targets read back once at load
+    //             (their memory is uploaded later); the per-frame one is never uploaded.
+    // Defaults to repeat.
+    enum class PixelReadback { Wait, Async, Skip, Gpu, Finish, NoWrite, Repeat };
+    static const PixelReadback pixel_mode = [] {
+        const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
+        const std::string_view mode = value != nullptr ? value : "repeat";
+        const PixelReadback result = mode == "async"     ? PixelReadback::Async
+                                     : mode == "skip"    ? PixelReadback::Skip
+                                     : mode == "gpu"     ? PixelReadback::Gpu
+                                     : mode == "finish"  ? PixelReadback::Finish
+                                     : mode == "nowrite" ? PixelReadback::NoWrite
+                                     : mode == "wait"    ? PixelReadback::Wait
+                                                         : PixelReadback::Repeat;
+        static constexpr const char* Names[] = {"wait",   "async",   "skip",  "gpu",
+                                                "finish", "nowrite", "repeat"};
+        LOG_INFO(Render_Vulkan, "Single-pixel render target readbacks: {}",
+                 Names[static_cast<int>(result)]);
+        return result;
+    }();
+    bool pixel_finish = false;
     const auto start = std::chrono::steady_clock::now();
     SmallVector<Common::UniqueFunction<void>, 8> completions;
     u64 bytes = 0;
@@ -160,11 +314,103 @@ void TextureCache::ProcessDownloadImages() {
     u64 single_pixels = 0;
     const bool grouped = batch && download_images.size() > 1;
     for (const ImageId image_id : download_images) {
+        {
+            const Image& image = slot_images[image_id];
+            const auto& info = image.info;
+            if (image.usage.render_target && info.size.width == 1 && info.size.height == 1 &&
+                watched_pixels.size() < 16 &&
+                std::ranges::find(watched_pixels, info.guest_address) == watched_pixels.end()) {
+                watched_pixels.push_back(info.guest_address);
+                Common::FarpointProbe::AddPixelAddress(info.guest_address);
+            }
+        }
+        if (pixel_mode != PixelReadback::Wait) {
+            const Image& image = slot_images[image_id];
+            const auto& info = image.info;
+            if (image.usage.render_target && !info.props.is_block && info.size.width == 1 &&
+                info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
+                if (pixel_mode == PixelReadback::Repeat) {
+                    constexpr u32 CopiesKept = 8;
+                    u32& copies = pixel_copies[info.guest_address];
+                    const bool needed =
+                        Common::FarpointProbe::PixelNeeded(info.guest_address);
+                    if (copies < CopiesKept || needed) {
+                        ++copies;
+                        if (copies == CopiesKept && !needed) {
+                            LOG_INFO(Render_Vulkan,
+                                     "Single-pixel render target {:#x} is read back over and "
+                                     "over; no longer copied back unless its memory is used",
+                                     info.guest_address);
+                        }
+                        goto normal_copy; // the usual waiting copy below
+                    } else {
+                        if (True(image.flags & ImageFlagBits::GpuModified)) {
+                            Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                         info.num_bits);
+                        }
+                        continue;
+                    }
+                }
+                if (pixel_mode == PixelReadback::Finish) {
+                    pixel_finish |= True(image.flags & ImageFlagBits::GpuModified);
+                    Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                 info.num_bits);
+                    continue;
+                }
+                if (pixel_mode == PixelReadback::NoWrite) {
+                    if (auto complete = QueueImageDownload(image_id, false, bytes)) {
+                        // the copy is made and waited for, then thrown away
+                        pixel_finish = true;
+                        Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                     info.num_bits);
+                    }
+                    continue;
+                }
+                if (pixel_mode == PixelReadback::Skip || pixel_mode == PixelReadback::Gpu) {
+                    const u32 pixel_bytes = info.num_bits / 8;
+                    if (pixel_mode == PixelReadback::Gpu) {
+                        auto it = std::ranges::find(gpu_pixels, info.guest_address,
+                                                    &GpuPixel::address);
+                        if (it != gpu_pixels.end()) {
+                            it->bytes = pixel_bytes;
+                            it->image_id = image_id;
+                        } else if (gpu_pixels.size() < 16) {
+                            gpu_pixels.push_back({info.guest_address, pixel_bytes, image_id});
+                            LOG_INFO(Render_Vulkan,
+                                     "Single-pixel render target {:#x} ({} bytes, {} in memory, "
+                                     "tiled {}) stays on the GPU",
+                                     info.guest_address, pixel_bytes, info.guest_size,
+                                     bool(info.props.is_tiled));
+                        }
+                    }
+                    if (True(image.flags & ImageFlagBits::GpuModified)) {
+                        Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                     info.num_bits);
+                    }
+                    continue;
+                }
+                auto complete = QueueImageDownload(image_id, true, bytes);
+                if (complete) {
+                    Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                 info.num_bits);
+                    scheduler.DeferPriorityOperation(std::move(complete));
+                }
+                continue;
+            }
+        }
+    normal_copy:
         auto complete = QueueImageDownload(image_id, grouped, bytes);
         if (!complete) {
             continue;
         }
         ++images;
+        {
+            const Image& probe_image = slot_images[image_id];
+            Common::FarpointProbe::AddImageReadback(
+                probe_image.info.guest_address, probe_image.info.size.width,
+                probe_image.info.size.height, probe_image.info.num_bits,
+                !probe_image.usage.render_target);
+        }
         const auto& size = slot_images[image_id].info.size;
         single_pixels += size.width == 1 && size.height == 1 && size.depth == 1;
         if (grouped) {
@@ -180,7 +426,15 @@ void TextureCache::ProcessDownloadImages() {
             complete();
         }
     }
+    if (pixel_finish) {
+        const auto finish_start = std::chrono::steady_clock::now();
+        scheduler.Finish();
+        Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::ImageReadback, finish_start);
+    }
     download_images.clear();
+    if (images != 0) {
+        Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::ImageReadback, start);
+    }
     if (timing && images != 0) {
         static auto report_start = start;
         static u64 batches = 0, total_images = 0, total_bytes = 0, total_single_pixels = 0;
@@ -436,8 +690,66 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {depth_image_id, -1, -1};
         }
 
+        // The cached image's contents are older than memory: the title has written this range
+        // from the CPU since (a file read, for instance) and the cached image was not used after
+        // that. Expanding it would copy those old contents over the freshly read data; for
+        // levels the old image has, only memory is right. Farpoint: a pool address once used by
+        // a GPU-drawn 128-bit target (256x256, one level) is reused for a BC3 1024x1024 texture,
+        // and the expansion below put the old target's texels over the texture's largest level,
+        // so it read as blank on the card while memory held the real image (sandstorm dust
+        // drawn as dark specks). Treated like pool reuse instead: a new image is made from
+        // memory. SHADPS4_EXPAND_STALE=1 restores the old behaviour.
+        static const bool expand_stale = [] {
+            const char* value = std::getenv("SHADPS4_EXPAND_STALE");
+            return value != nullptr && value[0] == '1';
+        }();
+        // The cases below that copy the cached image into a new one (ExpandImage).
+        const bool will_expand =
+            (image_info.props.is_block && !cache_image.info.props.is_block) ||
+            (image_info.guest_size == cache_image.info.guest_size &&
+             (image_info.type == AmdGpu::ImageType::Color3D ||
+              cache_image.info.type == AmdGpu::ImageType::Color3D)) ||
+            (image_info.pixel_format == cache_image.info.pixel_format &&
+             image_info.guest_size > cache_image.info.guest_size &&
+             image_info.type == cache_image.info.type &&
+             image_info.resources > cache_image.info.resources);
+        if (!expand_stale && will_expand && True(cache_image.flags & ImageFlagBits::CpuDirty)) {
+            static u32 logged = 0; // GPU thread only
+            if (logged++ < 32) {
+                LOG_INFO(Render_Vulkan,
+                         "Image at {:#x}: cached {} {}x{} ({} levels, {} layers{}) changed in "
+                         "memory since; not carried into the {} {}x{} ({} levels) asked for, new "
+                         "image made from memory{}",
+                         image_info.guest_address, vk::to_string(cache_image.info.pixel_format),
+                         cache_image.info.size.width, cache_image.info.size.height,
+                         cache_image.info.resources.levels, cache_image.info.resources.layers,
+                         True(cache_image.flags & ImageFlagBits::GpuModified) ? ", drawn by the GPU"
+                                                                              : "",
+                         vk::to_string(image_info.pixel_format), image_info.size.width,
+                         image_info.size.height, image_info.resources.levels,
+                         safe_to_delete ? ", old one freed" : "");
+            }
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+
         // Compressed view of uncompressed image with same block size.
         if (image_info.props.is_block && !cache_image.info.props.is_block) {
+            static u32 logged = 0; // GPU thread only
+            if (logged++ < 32) {
+                LOG_INFO(Render_Vulkan,
+                         "Image at {:#x}: {} {}x{} ({} levels) asked for over cached {} {}x{} ({} "
+                         "levels), flags {:#x}; the cached image is copied into its first {} "
+                         "level(s)",
+                         image_info.guest_address, vk::to_string(image_info.pixel_format),
+                         image_info.size.width, image_info.size.height,
+                         image_info.resources.levels, vk::to_string(cache_image.info.pixel_format),
+                         cache_image.info.size.width, cache_image.info.size.height,
+                         cache_image.info.resources.levels, u32(cache_image.flags),
+                         std::min(image_info.resources.levels, cache_image.info.resources.levels));
+            }
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
@@ -454,6 +766,39 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             image_info.pitch == cache_image.info.pitch && image_info.resources.levels == 1 &&
             cache_image.info.resources.levels == 1 && image_info.resources.layers == 1 &&
             cache_image.info.resources.layers == 1;
+
+        // More layers asked for than the cached image has (Farpoint: a cube render target for a
+        // reflection or sky-light capture placed where a single-layer texture used to be). A
+        // view of the old image cannot hold the other faces, so every face would be drawn into
+        // layer 0 and the capture comes out wrong (the green world after some level changes).
+        // Treated like pool reuse instead: a new image is made. Same format and larger is left
+        // to the expansion below, which keeps the old content. SHADPS4_LAYER_OVERLAP_VIEW=1
+        // restores the old behaviour.
+        static const bool layer_view = [] {
+            const char* value = std::getenv("SHADPS4_LAYER_OVERLAP_VIEW");
+            return value != nullptr && value[0] == '1';
+        }();
+        const bool expandable = image_info.pixel_format == cache_image.info.pixel_format &&
+                                image_info.type == cache_image.info.type &&
+                                image_info.guest_size > cache_image.info.guest_size;
+        if (!layer_view && image_info.resources.layers > cache_image.info.resources.layers &&
+            image_info.type != AmdGpu::ImageType::Color3D &&
+            cache_image.info.type != AmdGpu::ImageType::Color3D && !expandable) {
+            static u32 logged = 0; // GPU thread only
+            if (logged++ < 16) {
+                LOG_INFO(Render_Vulkan,
+                         "Image at {:#x}: {} layers asked for, {} cached ({} levels, {}); new "
+                         "image made{}",
+                         image_info.guest_address, image_info.resources.layers,
+                         cache_image.info.resources.layers, cache_image.info.resources.levels,
+                         vk::to_string(cache_image.info.pixel_format),
+                         safe_to_delete ? ", old one freed" : "");
+            }
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
 
         // Size and resources are less than or equal, use image view.
         if (image_info.pixel_format != cache_image.info.pixel_format ||
@@ -619,6 +964,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 // We have a larger image created and a separate one, representing a subres of it
                 // bound as render target. In this case we need to rebind render target.
                 if (cache_image.binding.is_target) {
+                    // Diagnostic (Farpoint: the green world, see ProbeWatch in vk_rasterizer.cpp).
+                    static u32 target_lines = 0; // GPU thread only
+                    if (image_info.resources.layers >= 6 && image_info.resources.levels > 1 &&
+                        target_lines < 200) {
+                        ++target_lines;
+                        LOG_INFO(Render_Vulkan,
+                                 "ProbeWatch: target image {:#x} {}x{} {} is level {} layer {} of "
+                                 "the image asked for at {:#x}; dropped without a copy{}",
+                                 cache_image.info.guest_address, cache_image.info.size.width,
+                                 cache_image.info.size.height,
+                                 vk::to_string(cache_image.info.pixel_format), mip, slice,
+                                 image_info.guest_address,
+                                 merged_image_id ? "" : " (no image yet to rebind to)");
+                    }
                     cache_image.binding.needs_rebind = 1u;
                     if (merged_image_id) {
                         GetImage(merged_image_id).binding.is_target = 1u;
@@ -629,10 +988,41 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 }
 
                 // We need to have a larger, already allocated image to copy this one into
+                // Diagnostic (Farpoint: the green world, see ProbeWatch in vk_rasterizer.cpp):
+                // pieces copied into, or left out of, a layered image with levels are listed.
+                static u32 piece_lines = 0; // GPU thread only
+                const bool watch_piece = image_info.resources.layers >= 6 &&
+                                         image_info.resources.levels > 1 && piece_lines < 400;
                 if (merged_image_id) {
                     auto& merged_image = slot_images[merged_image_id];
+                    if (watch_piece) {
+                        ++piece_lines;
+                        LOG_INFO(Render_Vulkan,
+                                 "ProbeWatch: image {:#x} {}x{} {}{} copied into level {} layer "
+                                 "{} of {:#x}",
+                                 cache_image.info.guest_address, cache_image.info.size.width,
+                                 cache_image.info.size.height,
+                                 vk::to_string(cache_image.info.pixel_format),
+                                 True(cache_image.flags & ImageFlagBits::GpuModified)
+                                     ? " (drawn by the GPU)"
+                                     : "",
+                                 mip, slice, merged_image.info.guest_address);
+                    }
                     runtime.CopyMip(&cache_image, &merged_image, mip, slice);
                     FreeImage(cache_image_id);
+                } else if (watch_piece) {
+                    ++piece_lines;
+                    LOG_INFO(Render_Vulkan,
+                             "ProbeWatch: image {:#x} {}x{} {}{} is level {} layer {} of the image "
+                             "asked for at {:#x}, but there is no image yet to copy it into; "
+                             "left out",
+                             cache_image.info.guest_address, cache_image.info.size.width,
+                             cache_image.info.size.height,
+                             vk::to_string(cache_image.info.pixel_format),
+                             True(cache_image.flags & ImageFlagBits::GpuModified)
+                                 ? " (drawn by the GPU)"
+                                 : "",
+                             mip, slice, image_info.guest_address);
                 }
             }
         }
@@ -699,18 +1089,45 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         image_ids.clear();
         ForEachImageInRegion(info.guest_address, info.guest_size,
                              [&](ImageId id, Image& image) { image_ids.push_back(id); });
+        // The level and layer found for the request are kept unless a later overlap gives a
+        // different image or a level/layer of its own. Before, each step reset them: when the
+        // request was a level of a larger image (a render target at one level of a cube) and a
+        // later step merged a small piece into that same image (returning it with no level),
+        // the draw went to level 0 instead. Farpoint: UE4's sky-light filter drew faces 3-5 of
+        // level 1 into level 0 of the scratch cube, whose level 1 kept the clear value
+        // (0, 10000, 0, 0): the green world. SHADPS4_OVERLAP_VIEW_RESET=1 restores the reset.
+        static const bool view_reset = [] {
+            const char* value = std::getenv("SHADPS4_OVERLAP_VIEW_RESET");
+            return value != nullptr && value[0] == '1';
+        }();
         for (const auto& cache_id : image_ids) {
-            view_mip = -1;
-            view_slice = -1;
+            if (view_reset) {
+                view_mip = -1;
+                view_slice = -1;
+            }
 
+            const VAddr piece_address = slot_images[cache_id].info.guest_address;
             const auto& merged_info = image_id ? slot_images[image_id].info : info;
             auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
                 ResolveOverlap(merged_info, desc.type, cache_id, image_id);
-            if (overlap_image_id) {
-                image_id = overlap_image_id;
+            if (!overlap_image_id) {
+                continue;
+            }
+            const bool same_image = overlap_image_id == image_id;
+            if (view_reset || !same_image || overlap_view_mip >= 0 || overlap_view_slice >= 0) {
                 view_mip = overlap_view_mip;
                 view_slice = overlap_view_slice;
+            } else if (view_mip >= 0 || view_slice >= 0) {
+                static u32 logged = 0; // GPU thread only
+                if (logged++ < 32) {
+                    LOG_INFO(Render_Vulkan,
+                             "Image at {:#x}: level {} layer {} of image {:#x} kept after a piece "
+                             "{:#x} was merged into it",
+                             info.guest_address, view_mip, view_slice,
+                             slot_images[image_id].info.guest_address, piece_address);
+                }
             }
+            image_id = overlap_image_id;
         }
     }
 
@@ -730,6 +1147,19 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     if (!image_id) {
         image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
         RegisterImage(image_id);
+        // Diagnostic (Farpoint: the green world, see ProbeWatch in vk_rasterizer.cpp).
+        static u32 new_lines = 0; // GPU thread only
+        if (info.resources.layers >= 6 && info.resources.levels > 1 && new_lines < 200) {
+            ++new_lines;
+            LOG_INFO(Render_Vulkan,
+                     "ProbeWatch: new image {:#x} {}x{} {} levels {} layers {} ({})",
+                     info.guest_address, info.size.width, info.size.height,
+                     vk::to_string(info.pixel_format), info.resources.levels,
+                     info.resources.layers,
+                     desc.type == BindingType::RenderTarget ? "as a target"
+                     : desc.type == BindingType::Storage    ? "as storage"
+                                                            : "as a texture");
+        }
     }
 
     Image& image = slot_images[image_id];
@@ -774,8 +1204,128 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     return {};
 }
 
-ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
+float TextureCache::DumpGpuImage(ImageId image_id, const std::filesystem::path& capture) {
+    Image& dumped = slot_images[image_id];
+    const auto& info = dumped.info;
+    const u32 layers = info.resources.layers;
+    SmallVector<vk::BufferImageCopy, 16> copies;
+    std::string layout;
+    u64 total = 0;
+    for (u32 m = 0; m < info.resources.levels; ++m) {
+        const u32 width = std::max(info.size.width >> m, 1u);
+        const u32 height = std::max(info.size.height >> m, 1u);
+        const u64 across = info.props.is_block ? (width + 3) / 4 : width;
+        const u64 down = info.props.is_block ? (height + 3) / 4 : height;
+        const u64 bytes = across * down * (info.num_bits / 8) * layers;
+        copies.push_back({
+            .bufferOffset = total,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .mipLevel = m,
+                .baseArrayLayer = 0,
+                .layerCount = layers,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        });
+        layout += fmt::format("gpu_mip={} offset={} size={}\n", m, total, bytes);
+        total += (bytes + 15) & ~15ull;
+    }
+    const auto download =
+        runtime.GetStagingPool().Request(total, MemoryType::HostCached, 16, false);
+    for (auto& copy : copies) {
+        copy.bufferOffset += download.offset;
+    }
+    runtime.DownloadImage(&dumped, download.buffer, copies);
+    scheduler.Finish();
+    download.Invalidate();
+    auto gpu_path = capture;
+    gpu_path += ".gpu.bin";
+    std::ofstream gpu(gpu_path, std::ios::binary);
+    gpu.write(reinterpret_cast<const char*>(download.mapped), total);
+    auto meta_path = capture;
+    meta_path += ".txt";
+    std::ofstream meta(meta_path, std::ios::app);
+    meta << layout;
+    // Share of level-1 texels at UE4's scratch clear value (green 9000 or more, red below 1).
+    float green = -1.0f;
+    if (info.pixel_format == vk::Format::eR16G16B16A16Sfloat && info.resources.levels > 1) {
+        const u8* level1 = static_cast<const u8*>(download.mapped) + copies[1].bufferOffset -
+                           download.offset;
+        const u64 texels = u64(std::max(info.size.width >> 1, 1u)) *
+                           std::max(info.size.height >> 1, 1u) * std::min(layers, 6u);
+        u64 count = 0;
+        for (u64 t = 0; t < texels; ++t) {
+            u16 r, g;
+            std::memcpy(&r, level1 + t * 8, 2);
+            std::memcpy(&g, level1 + t * 8 + 2, 2);
+            count += g >= 0x7065 && g < 0x7C00 && (r & 0x7FFF) < 0x3C00;
+        }
+        green = texels ? float(count) / float(texels) : 0.0f;
+    }
+    return green;
+}
+
+ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc_in) {
     Image& image = slot_images[image_id];
+    // A diagnostic (Ctrl+Shift+V): the textures of one class are seen at their largest level
+    // only, as Ctrl+Shift+L does for all of them, to find which class the darkened pieces on
+    // Farpoint's rocks come from. 1 all, 2 written by the GPU, 3 loaded from memory, 4 cube or
+    // array, 5 block-compressed single-layer, 6 other single-layer.
+    ImageDesc desc_copy = desc_in;
+    if (const int top_class = Common::g_top_level_class.load(std::memory_order_relaxed);
+        top_class != 0 && desc_in.type != BindingType::Storage &&
+        desc_in.view_info.range.extent.levels > 1) {
+        const bool gpu_written = True(image.flags & ImageFlagBits::GpuModified) ||
+                                 image.usage.render_target || image.usage.depth_target;
+        const bool layered = image.info.resources.layers > 1;
+        const bool block = image.info.props.is_block;
+        bool chosen = false;
+        switch (top_class) {
+        case 1: chosen = true; break;
+        case 2: chosen = gpu_written; break;
+        case 3: chosen = !gpu_written; break;
+        case 4: chosen = layered; break;
+        case 5: chosen = !layered && block; break;
+        case 6: chosen = !layered && !block; break;
+        default: {
+            // 11-14 (Ctrl+Shift+N): block-compressed single-layer textures by format.
+            const auto format = static_cast<u32>(image.info.pixel_format);
+            const bool bc1 = format >= 131 && format <= 134;    // BC1
+            const bool bc23 = format >= 135 && format <= 138;   // BC2, BC3
+            const bool bc45 = format >= 139 && format <= 142;   // BC4, BC5
+            const bool one_block = !layered && block;
+            chosen = (top_class == 11 && one_block && bc1) ||
+                     (top_class == 12 && one_block && bc23) ||
+                     (top_class == 13 && one_block && bc45) ||
+                     (top_class == 14 && one_block && !bc1 && !bc23 && !bc45);
+            break;
+        }
+        }
+        // 21-24 (Ctrl+Shift+J): BC2/BC3 single-layer textures split further: 21 sRGB, 22 not
+        // sRGB, 23 at least 2048 wide, 24 at most 1024 wide.
+        // 31-35 (Ctrl+Shift+K): every BC2/BC3 single-layer texture keeps only its first 2, 3, 4,
+        // 6 or 8 levels.
+        const auto format = static_cast<u32>(image.info.pixel_format);
+        const bool bc23 = !layered && block && format >= 135 && format <= 138;
+        const bool srgb = format == 136 || format == 138;
+        const u32 width = image.info.size.width;
+        if (top_class >= 21 && top_class <= 24) {
+            chosen = bc23 && ((top_class == 21 && srgb) || (top_class == 22 && !srgb) ||
+                              (top_class == 23 && width >= 2048) ||
+                              (top_class == 24 && width <= 1024));
+        }
+        if (top_class >= 31 && top_class <= 35 && bc23) {
+            static constexpr u16 kept[] = {2, 3, 4, 6, 8};
+            desc_copy.view_info.range.extent.levels =
+                std::min(desc_copy.view_info.range.extent.levels, kept[top_class - 31]);
+        } else if (chosen) {
+            desc_copy.view_info.range.extent.levels = 1;
+        }
+    }
+    const ImageDesc& desc = desc_copy;
     if (desc.type == BindingType::Storage) {
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
@@ -784,8 +1334,74 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             download_images.emplace(image_id);
         }
     }
+    if (const u32 epoch = Common::g_texture_refresh_requests.load(std::memory_order_relaxed);
+        image.refresh_epoch != epoch) {
+        image.refresh_epoch = epoch;
+        if (desc.type != BindingType::Storage &&
+            False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty)) &&
+            !image.usage.render_target && !image.usage.depth_target &&
+            image.info.guest_address != 0) {
+            std::scoped_lock lk{image.mutex};
+            image.flags |= ImageFlagBits::CpuDirty;
+            UntrackImage(image_id);
+            static u32 logged_epoch = 0; // GPU thread only
+            if (logged_epoch != epoch) {
+                logged_epoch = epoch;
+                LOG_INFO(Render_Vulkan, "Textures are being read again from memory (request {})",
+                         epoch);
+            }
+        }
+    }
     UpdateImage(image_id);
-    CaptureSampledTexture(image);
+    // The texture as the graphics card holds it, level by level, rows packed, written to
+    // <capture>.gpu.bin with its layout appended to <capture>.txt.
+    if (const auto capture = CaptureSampledTexture(image, desc.view_info, buffer_cache);
+        !capture.empty() && image.info.num_samples == 1 && !image.info.props.is_depth &&
+        !image.info.props.is_volume) {
+        (void)DumpGpuImage(image_id, capture);
+    }
+#ifdef _WIN32
+    // At the start of a capture, also the layered images with levels that draws or dispatches
+    // wrote (Farpoint: the scratch and final cubes of a sky capture), named <addr>_<fmt>_written.
+    static u32 written_serial = 0; // GPU thread only
+    if (written_serial != g_capture_serial) {
+        written_serial = g_capture_serial;
+        std::vector<VAddr> addresses;
+        {
+            std::scoped_lock lock{Common::g_probe_written_mutex};
+            addresses.assign(Common::g_probe_written.begin(), Common::g_probe_written.end());
+        }
+        u32 written = 0;
+        for (const VAddr address : addresses) {
+            ForEachImageWithAddress(address, [&](ImageId id, Image& candidate) {
+                const auto& info = candidate.info;
+                if (written >= 64 || info.guest_address != address || info.num_samples != 1 ||
+                    info.props.is_depth || info.props.is_volume || info.resources.layers < 6 ||
+                    info.resources.levels < 2) {
+                    return;
+                }
+                ++written;
+                const auto stem = g_capture_directory /
+                                  fmt::format("{:x}_{}_written", info.guest_address,
+                                              static_cast<u32>(info.pixel_format));
+                auto meta_path = stem;
+                meta_path += ".txt";
+                {
+                    std::ofstream meta(meta_path);
+                    meta << fmt::format(
+                        "format={} width={} height={} levels={} layers={} flags={:#x} "
+                        "size={}\n",
+                        vk::to_string(info.pixel_format), info.size.width, info.size.height,
+                        info.resources.levels, info.resources.layers,
+                        static_cast<u32>(candidate.flags), info.guest_size);
+                }
+                (void)DumpGpuImage(id, stem);
+            });
+        }
+        LOG_INFO(Render_Vulkan, "Texture source capture: {} written layered images added",
+                 written);
+    }
+#endif
     return image.FindView(desc.view_info);
 }
 
@@ -890,6 +1506,12 @@ void TextureCache::RefreshImage(Image& image) {
         image.hash = hash;
     }
 
+    if (HasGpuPixels() && image.info.size.width == 1 && image.info.size.height == 1) {
+        ForEachGpuPixel(image.info.guest_address, 1, [&](GpuPixel&) {
+            Common::FarpointProbe::AddPixelOutcome(Common::FarpointProbe::PixelOutcome::Refreshed,
+                                                   static_cast<u32>(image.flags));
+        });
+    }
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
@@ -940,10 +1562,15 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth) {
     // Compare and plain uses of one S# need separate samplers.
-    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), is_depth);
+    const int full_size_only = Common::g_full_size_textures.load(std::memory_order_relaxed);
+    const float extra_lod_bias = Common::g_upscale_lod_bias.load(std::memory_order_relaxed);
+    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)),
+                                 u64(is_depth) | (u64(full_size_only) << 1) |
+                                     (u64(std::bit_cast<u32>(extra_lod_bias)) << 8));
     const auto [it, new_sampler] = samplers.try_emplace(hash);
     if (new_sampler) {
-        it->second = slot_samplers.Insert(instance, sharp, border_color_base, is_depth);
+        it->second = slot_samplers.Insert(instance, sharp, border_color_base, is_depth,
+                                          full_size_only, extra_lod_bias);
         Sampler& sampler = slot_samplers[it->second];
         sampler.hash = hash;
         sampler_lru_cache.Insert(sampler, gc_tick);
@@ -954,7 +1581,27 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
     return sampler.Handle();
 }
 
-void TextureCache::RegisterImage(ImageId image_id) {
+void TextureCache::NoteImageEvent(bool registered, ImageId image_id, u32 line) {
+    if (watched_pixels.empty() || !Common::FarpointProbe::Enabled()) {
+        return;
+    }
+    const Image& image = slot_images[image_id];
+    const auto& info = image.info;
+    if (std::ranges::find(watched_pixels, info.guest_address) == watched_pixels.end()) {
+        return;
+    }
+    const u32 usage = (image.usage.texture ? 1u : 0u) | (image.usage.storage ? 2u : 0u) |
+                      (image.usage.render_target ? 4u : 0u) |
+                      (image.usage.depth_target ? 8u : 0u);
+    Common::FarpointProbe::AddImageEvent(registered, line, info.guest_address, info.size.width,
+                                         info.size.height, info.num_bits,
+                                         static_cast<u32>(info.pixel_format),
+                                         bool(info.props.is_tiled), usage,
+                                         static_cast<u32>(image.flags));
+}
+
+void TextureCache::RegisterImage(ImageId image_id, std::source_location where) {
+    NoteImageEvent(true, image_id, where.line());
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
@@ -1199,6 +1846,11 @@ void TextureCache::DeleteImage(ImageId image_id) {
         std::unique_lock lk{download_images_mutex};
         if (download_images.contains(image_id)) {
             download_images.erase(image_id);
+        }
+    }
+    for (auto& pixel : gpu_pixels) {
+        if (pixel.image_id == image_id) {
+            pixel.image_id = {};
         }
     }
 

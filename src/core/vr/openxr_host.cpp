@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include <algorithm>
 #include <array>
@@ -11,7 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <windows.h>
@@ -22,12 +26,15 @@
 #include <unknwn.h>
 
 #include <SDL3/SDL_events.h>
+#include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "common/path_util.h"
 #include "common/polyfill_thread.h"
 #include "common/singleton.h"
 #include "common/thread.h"
 #include "core/vr/late_frame_wait.h"
+#include "core/vr/menu_panel.h"
 #include "core/vr/openxr_host.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/move/move.h"
@@ -45,6 +52,15 @@
 #include <openxr/openxr_platform.h>
 
 #include "core/vr/openxr_view.h"
+
+namespace Vulkan::FarpointDlss { // video_core/renderer_vulkan/vk_farpoint_dlss.cpp
+int Mode();
+void SetMode(int mode);
+int Quality();
+void SetQuality(int quality);
+float Sharpening();
+void SetSharpening(float amount);
+} // namespace Vulkan::FarpointDlss
 
 namespace Core::Vr {
 
@@ -393,6 +409,39 @@ struct OpenXrHost::Impl {
     std::array<vk::CommandBuffer, NumCommandBuffers> command_buffers;
     std::array<vk::Fence, NumCommandBuffers> fences;
     u32 next_command_buffer{};
+
+    // The VR settings (smooth turning speed, anti-aliasing, sharpening) and their menu
+    // (Insert; see UpdateTurnMenu). The menu is a quad layer of its own before the eyes, drawn
+    // on the CPU.
+    int turn_percent{MenuPanel::GamePercent};
+    bool dlaa_saved{};
+    int dlss_mode{};
+    // The DLSS mode this run started with (0 when it started without DLAA): the game's render
+    // size is chosen once, at start. A change of it while playing left DLSS a frame behind
+    // the picture (build 77), so a DLSS mode, or anti-aliasing while upscaling, chosen in the
+    // menu is saved and takes effect at the next start.
+    int running_quality{};
+    int sharpen_percent{};
+    MenuPanel::Row menu_row{MenuPanel::Row::TurnSpeed};
+    int menu_seen_mode{-1};
+    bool settings_loaded{};
+    Clock::time_point turn_before;
+    bool turn_before_valid{};
+    bool menu_open{};
+    bool menu_dirty{true};
+    bool menu_uploaded{};
+    bool menu_failed{};
+    std::array<bool, 5> menu_keys{}; // Insert, left, right, up, down arrows
+    Clock::time_point menu_repeat_at;
+    XrSwapchain menu_swapchain{XR_NULL_HANDLE};
+    std::vector<XrSwapchainImageVulkanKHR> menu_images;
+    vk::Format menu_format{vk::Format::eUndefined};
+    vk::Buffer menu_buffer;
+    vk::DeviceMemory menu_memory;
+    void* menu_mapped{};
+    vk::CommandBuffer menu_cmdbuf;
+    vk::Fence menu_fence;
+    std::vector<u8> menu_pixels;
 
     // The title's frames on their way here.
     std::mutex slot_mutex;
@@ -1354,12 +1403,76 @@ struct OpenXrHost::Impl {
         const auto trigger = [](float value) {
             return value < 0.12f ? 0 : static_cast<int>(std::lround(value * 255.0f));
         };
+        // Farpoint walks the way the gun points: its movement code adds the gun's heading to
+        // the stick's direction. With SHADPS4_XR_MOVE_BY=head the stick is turned here by the
+        // angle from the gun's heading to the head's, so that the same sum comes out as the
+        // way the player looks. (A head or gun pointing nearly straight up or down has no
+        // heading: the last angle is kept.)
+        static const bool move_by_head = [] {
+            const char* value = std::getenv("SHADPS4_XR_MOVE_BY");
+            const bool enabled = value && std::string_view{value} == "head";
+            LOG_INFO(Core_Vr, "The stick moves the player the way the {} points",
+                     enabled ? "head" : "controller in the game");
+            return enabled;
+        }();
+        XrVector2f steer = move;
+        if (move_by_head) {
+            static float move_turn = 0.0f;
+            const XrVector3f head_forward = Rotate(head_pose.orientation, {0.0f, 0.0f, -1.0f});
+            const XrVector3f gun_forward =
+                Rotate(controller_pose.orientation, {0.0f, 0.0f, -1.0f});
+            if (std::hypot(head_forward.x, head_forward.z) > 0.25f &&
+                std::hypot(gun_forward.x, gun_forward.z) > 0.25f) {
+                move_turn = std::atan2(head_forward.x, -head_forward.z) -
+                            std::atan2(gun_forward.x, -gun_forward.z);
+            }
+            const float c = std::cos(move_turn);
+            const float s = std::sin(move_turn);
+            steer = {move.x * c + move.y * s, move.y * c - move.x * s};
+        }
+        // SHADPS4_XR_CROUCH=<metres>: the right stick pulled down crouches, and pulled down
+        // again stands up. Every tracked position is lowered by that much over a third of a
+        // second (see g_crouch_drop), which the title sees as the player ducking. The stick's
+        // up and down no longer reach the title while this is on.
+        static const float crouch_depth = [] {
+            const char* value = std::getenv("SHADPS4_XR_CROUCH");
+            const float depth = value ? static_cast<float>(std::atof(value)) : 0.0f;
+            const float result = depth >= 0.05f && depth <= 1.2f ? depth : 0.0f;
+            LOG_INFO(Core_Vr, "Crouching with the right stick: {} m (0 = off)", result);
+            return result;
+        }();
+        float look_y = finger.y;
+        if (crouch_depth > 0.0f && gamepad_layout) {
+            static bool crouched = false;
+            static bool pulled = false;
+            static float drop = 0.0f;
+            static auto before = Clock::now();
+            const auto now = Clock::now();
+            const float elapsed =
+                std::clamp(std::chrono::duration<float>(now - before).count(), 0.0f, 0.1f);
+            before = now;
+            // Pulled well down and not to a side; let go again before it counts once more.
+            const bool down = finger.y < -0.7f && std::abs(finger.x) < 0.5f;
+            if (down && !pulled) {
+                crouched = !crouched;
+                LOG_INFO(Core_Vr, "Right stick pulled down: {}", crouched ? "crouch" : "stand");
+            }
+            pulled = down || (pulled && finger.y < -0.4f);
+            const float target = crouched ? crouch_depth : 0.0f;
+            const float step = crouch_depth * elapsed / 0.33f;
+            drop = target > drop ? std::min(target, drop + step) : std::max(target, drop - step);
+            g_crouch_drop.store(drop, std::memory_order_relaxed);
+            look_y = 0.0f;
+        }
+        // The title turns the player with the right stick, at the speed chosen in the menu
+        // (see SmoothTurn).
+        const float turn_x = gamepad_layout ? SmoothTurn(finger.x) : finger.x;
         // A stick pushed away from the player says +1 here, and 0 on a gamepad.
         const std::array<int, 6> axes{
-            axis(move.x),
-            axis(-move.y),
-            gamepad_layout ? axis(finger.x) : 128,
-            gamepad_layout ? axis(-finger.y) : 128,
+            axis(steer.x),
+            axis(-steer.y),
+            gamepad_layout ? axis(turn_x) : 128,
+            gamepad_layout ? axis(-look_y) : 128,
             trigger(left_trigger),
             trigger(right_trigger),
         };
@@ -1531,6 +1644,539 @@ struct OpenXrHost::Impl {
         return true;
     }
 
+    // --- VR settings ------------------------------------------------------------------------
+
+    static constexpr std::array<std::string_view, MenuPanel::DlssModes> DlssModeNames{
+        "dlaa", "quality", "balanced", "performance", "ultra_performance"};
+
+    static std::filesystem::path SettingsPath() {
+        return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr_settings.json";
+    }
+
+    /// vr_settings.json: {"turn_percent", "anti_aliasing": "dlaa" or "fxaa", "dlss_mode": "dlaa",
+    /// "quality", "balanced", "performance" or "ultra_performance", "sharpen_percent"}. Without it,
+    /// the speed of vr_turn_speed.json (the turning menu's file before the anti-aliasing and
+    /// sharpening joined it). SHADPS4_FARPOINT_DLAA, when set, chooses the anti-aliasing at start
+    /// over the file.
+    void LoadSettings() {
+        settings_loaded = true;
+        const auto read = [](const std::filesystem::path& path) {
+            std::ifstream file{path};
+            return file ? nlohmann::json::parse(file, nullptr, false) : nlohmann::json{};
+        };
+        const auto number = [](const nlohmann::json& json, const char* key) -> std::optional<int> {
+            if (const auto it = json.is_object() ? json.find(key) : json.end();
+                it != json.end() && it->is_number()) {
+                return it->get<int>();
+            }
+            return std::nullopt;
+        };
+        const auto stepped = [](int value, int step, int low, int high) {
+            return std::clamp((value + step / 2) / step * step, low, high);
+        };
+        nlohmann::json json = read(SettingsPath());
+        std::optional<int> percent = number(json, "turn_percent");
+        if (!json.is_object()) {
+            percent = number(
+                read(Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr_turn_speed.json"),
+                "percent");
+        }
+        if (percent) {
+            turn_percent = stepped(*percent, MenuPanel::StepPercent, MenuPanel::MinPercent,
+                                   MenuPanel::MaxPercent);
+        }
+        if (const auto it = json.is_object() ? json.find("anti_aliasing") : json.end();
+            it != json.end() && it->is_string()) {
+            dlaa_saved = it->get<std::string>() == "dlaa";
+        }
+        if (const auto it = json.is_object() ? json.find("dlss_mode") : json.end();
+            it != json.end() && it->is_string()) {
+            const auto found = std::ranges::find(DlssModeNames, it->get<std::string>());
+            dlss_mode =
+                found != DlssModeNames.end() ? static_cast<int>(found - DlssModeNames.begin()) : 0;
+        }
+        if (const auto sharpen = number(json, "sharpen_percent")) {
+            sharpen_percent =
+                stepped(*sharpen, MenuPanel::SharpenStepPercent, 0, MenuPanel::MaxSharpenPercent);
+        }
+        if (std::getenv("SHADPS4_FARPOINT_DLAA") == nullptr) {
+            Vulkan::FarpointDlss::SetMode(dlaa_saved ? 1 : 0);
+        }
+        running_quality = Vulkan::FarpointDlss::Mode() == 1 ? dlss_mode : 0;
+        Vulkan::FarpointDlss::SetQuality(running_quality);
+        Vulkan::FarpointDlss::SetSharpening(static_cast<float>(sharpen_percent) / 100.0f);
+        LOG_INFO(Core_Vr,
+                 "VR settings: smooth turning {}% of the game's own speed, anti-aliasing {}, "
+                 "DLSS mode {}, sharpening {}% (Insert opens the menu)",
+                 turn_percent, Vulkan::FarpointDlss::Mode() == 0 ? "the game's FXAA" : "DLAA",
+                 DlssModeNames[dlss_mode], sharpen_percent);
+    }
+
+    /// Whether the saved choice differs from what this run renders with.
+    bool RestartNeeded() const {
+        return (dlaa_saved ? dlss_mode : 0) != running_quality;
+    }
+
+    void SaveSettings() {
+        if (const int mode = Vulkan::FarpointDlss::Mode(); mode != 2 && running_quality == 0) {
+            dlaa_saved = mode == 1;
+        }
+        std::ofstream file{SettingsPath()};
+        file << nlohmann::json{{"turn_percent", turn_percent},
+                               {"anti_aliasing", dlaa_saved ? "dlaa" : "fxaa"},
+                               {"dlss_mode", std::string{DlssModeNames[dlss_mode]}},
+                               {"sharpen_percent", sharpen_percent}}
+                    .dump()
+             << "\n";
+    }
+
+    /// What the title is told of the right stick's left and right, for the speed chosen in the
+    /// menu. The title turns the player with it as fast as it is pushed, past a dead zone of
+    /// its own. Slower: the push past that dead zone is cut down in proportion. Faster: the
+    /// stick goes to the title as it is, and the seat is turned by the rest (Runtime::
+    /// TurnViewBy), at the title's speed times what it is short of. SHADPS4_XR_TURN_DEADZONE
+    /// (0.25, the game's own) and SHADPS4_XR_GAME_TURN_RATE (degrees a second with the stick
+    /// all the way over: the game's turn speed setting, 30-60, 49 in the save read) are what
+    /// is assumed of the title.
+    float SmoothTurn(float stick) {
+        static const float dead_zone =
+            std::clamp(EnvFloat("SHADPS4_XR_TURN_DEADZONE", 0.25f), 0.0f, 0.9f);
+        static const float game_rate =
+            std::clamp(EnvFloat("SHADPS4_XR_GAME_TURN_RATE", 49.0f), 10.0f, 720.0f) /
+            57.29578f;
+        const auto now = Clock::now();
+        const float elapsed =
+            turn_before_valid
+                ? std::clamp(std::chrono::duration<float>(now - turn_before).count(), 0.0f, 0.05f)
+                : 0.0f;
+        turn_before = now;
+        turn_before_valid = true;
+        if (!settings_loaded) {
+            LoadSettings();
+        }
+        const float size = std::min(std::abs(stick), 1.0f);
+        if (turn_percent == MenuPanel::GamePercent || size <= dead_zone) {
+            return stick;
+        }
+        const float sign = stick < 0.0f ? -1.0f : 1.0f;
+        const float speed = static_cast<float>(turn_percent) / 100.0f;
+        if (speed < 1.0f) {
+            return sign * (dead_zone + speed * (size - dead_zone));
+        }
+        const float share = (size - dead_zone) / (1.0f - dead_zone);
+        Runtime::Instance().TurnViewBy(sign * (speed - 1.0f) * game_rate * share * elapsed);
+        return stick;
+    }
+
+    /// Insert opens and closes the menu; while it is open, the up and down arrows choose a
+    /// row and the left and right arrows change it (held, they go on changing it).
+    /// SHADPS4_XR_TURN_MENU=0: no menu (the saved settings still apply).
+    void UpdateTurnMenu() {
+        static const bool enabled = [] {
+            const bool on = EnvFlag("SHADPS4_XR_TURN_MENU", true);
+            if (!on) {
+                LOG_INFO(Core_Vr, "VR settings: no menu");
+            }
+            return on;
+        }();
+        if (!settings_loaded) {
+            LoadSettings();
+        }
+        if (!enabled) {
+            return;
+        }
+        const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+        const bool insert = down(VK_INSERT);
+        const bool left = down(VK_LEFT);
+        const bool right = down(VK_RIGHT);
+        const bool up = down(VK_UP);
+        const bool down_arrow = down(VK_DOWN);
+        if (insert && !menu_keys[0]) {
+            menu_open = !menu_open;
+            SetMenuOpen(menu_open);
+            menu_dirty = true;
+            LOG_INFO(Core_Vr, "VR settings menu {}", menu_open ? "open" : "closed");
+            if (!menu_open) {
+                SaveSettings();
+            }
+        }
+        if (menu_open) {
+            constexpr int Rows = static_cast<int>(MenuPanel::Row::Count);
+            int row = static_cast<int>(menu_row);
+            if (up && !menu_keys[3]) {
+                row = std::max(row - 1, 0);
+            } else if (down_arrow && !menu_keys[4]) {
+                row = std::min(row + 1, Rows - 1);
+            }
+            if (row != static_cast<int>(menu_row)) {
+                menu_row = static_cast<MenuPanel::Row>(row);
+                menu_dirty = true;
+            }
+            const auto now = Clock::now();
+            int step = 0;
+            if (right && !menu_keys[2]) {
+                step = 1;
+                menu_repeat_at = now + std::chrono::milliseconds{400};
+            } else if (left && !menu_keys[1]) {
+                step = -1;
+                menu_repeat_at = now + std::chrono::milliseconds{400};
+            } else if (left != right && now >= menu_repeat_at &&
+                       menu_row != MenuPanel::Row::AntiAliasing &&
+                       menu_row != MenuPanel::Row::DlssMode) {
+                step = right ? 1 : -1;
+                menu_repeat_at = now + std::chrono::milliseconds{90};
+            }
+            if (step != 0 && ChangeSetting(step)) {
+                menu_dirty = true;
+                SaveSettings();
+            }
+            const int mode = Vulkan::FarpointDlss::Mode();
+            if (mode != menu_seen_mode) {
+                menu_seen_mode = mode;
+                menu_dirty = true;
+            }
+            if (menu_dirty) {
+                UploadMenu();
+            }
+        }
+        menu_keys = {insert, left, right, up, down_arrow};
+    }
+
+    /// One step of the chosen row, left (-1) or right (+1); whether anything changed.
+    bool ChangeSetting(int step) {
+        switch (menu_row) {
+        case MenuPanel::Row::TurnSpeed: {
+            const int wanted = std::clamp(turn_percent + step * MenuPanel::StepPercent,
+                                          MenuPanel::MinPercent, MenuPanel::MaxPercent);
+            if (wanted == turn_percent) {
+                return false;
+            }
+            turn_percent = wanted;
+            LOG_INFO(Core_Vr, "VR settings: smooth turning {}%", turn_percent);
+            return true;
+        }
+        case MenuPanel::Row::AntiAliasing: {
+            const int wanted = step > 0 ? 1 : 0;
+            if (running_quality > 0) {
+                // Upscaling: leaving DLAA would change the render size; saved for next time.
+                if (wanted == (dlaa_saved ? 1 : 0)) {
+                    return false;
+                }
+                dlaa_saved = wanted == 1;
+                LOG_INFO(Core_Vr, "VR settings: anti-aliasing {} from the next start",
+                         dlaa_saved ? "DLAA" : "the game's FXAA");
+                return true;
+            }
+            const int mode = Vulkan::FarpointDlss::Mode();
+            if (wanted == mode) {
+                return false;
+            }
+            Vulkan::FarpointDlss::SetMode(wanted);
+            dlaa_saved = wanted == 1;
+            LOG_INFO(Core_Vr, "VR settings: anti-aliasing {}",
+                     wanted == 1 ? "DLAA" : "the game's FXAA");
+            return true;
+        }
+        case MenuPanel::Row::DlssMode: {
+            const int wanted = std::clamp(dlss_mode + step, 0, MenuPanel::DlssModes - 1);
+            if (wanted == dlss_mode) {
+                return false;
+            }
+            dlss_mode = wanted;
+            LOG_INFO(Core_Vr, "VR settings: DLSS mode {} from the next start",
+                     DlssModeNames[dlss_mode]);
+            return true;
+        }
+        case MenuPanel::Row::Sharpening: {
+            const int wanted = std::clamp(sharpen_percent + step * MenuPanel::SharpenStepPercent, 0,
+                                          MenuPanel::MaxSharpenPercent);
+            if (wanted == sharpen_percent) {
+                return false;
+            }
+            sharpen_percent = wanted;
+            Vulkan::FarpointDlss::SetSharpening(static_cast<float>(sharpen_percent) / 100.0f);
+            LOG_INFO(Core_Vr, "VR settings: sharpening {}%", sharpen_percent);
+            return true;
+        }
+        case MenuPanel::Row::Count:
+            break;
+        }
+        return false;
+    }
+
+    bool CreateMenuResources() {
+        if (menu_failed || session == XR_NULL_HANDLE || !command_pool) {
+            return false;
+        }
+        const vk::Device device = graphics.device;
+        if (!menu_buffer) {
+            constexpr vk::DeviceSize Size =
+                static_cast<vk::DeviceSize>(MenuPanel::Width) * MenuPanel::Height * 4;
+            const auto [buffer_result, buffer] = device.createBuffer(vk::BufferCreateInfo{
+                .size = Size,
+                .usage = vk::BufferUsageFlagBits::eTransferSrc,
+                .sharingMode = vk::SharingMode::eExclusive,
+            });
+            if (buffer_result != vk::Result::eSuccess) {
+                menu_failed = true;
+                return false;
+            }
+            const vk::MemoryRequirements needs = device.getBufferMemoryRequirements(buffer);
+            const vk::PhysicalDeviceMemoryProperties properties =
+                graphics.physical_device.getMemoryProperties();
+            constexpr vk::MemoryPropertyFlags Wanted =
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+            u32 type = properties.memoryTypeCount;
+            for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
+                if ((needs.memoryTypeBits & (1u << i)) != 0 &&
+                    (properties.memoryTypes[i].propertyFlags & Wanted) == Wanted) {
+                    type = i;
+                    break;
+                }
+            }
+            vk::DeviceMemory memory;
+            void* mapped = nullptr;
+            bool ok = type < properties.memoryTypeCount;
+            if (ok) {
+                const auto [memory_result, allocated] = device.allocateMemory(
+                    vk::MemoryAllocateInfo{.allocationSize = needs.size, .memoryTypeIndex = type});
+                ok = memory_result == vk::Result::eSuccess;
+                memory = allocated;
+            }
+            ok = ok && device.bindBufferMemory(buffer, memory, 0) == vk::Result::eSuccess;
+            if (ok) {
+                const auto [map_result, pointer] = device.mapMemory(memory, 0, Size);
+                ok = map_result == vk::Result::eSuccess;
+                mapped = pointer;
+            }
+            vk::CommandBuffer cmdbuf;
+            if (ok) {
+                const vk::CommandBufferAllocateInfo allocate_info = {
+                    .commandPool = command_pool,
+                    .level = vk::CommandBufferLevel::ePrimary,
+                    .commandBufferCount = 1,
+                };
+                ok = device.allocateCommandBuffers(&allocate_info, &cmdbuf) == vk::Result::eSuccess;
+            }
+            vk::Fence fence;
+            if (ok) {
+                const auto [fence_result, created] = device.createFence(
+                    vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
+                ok = fence_result == vk::Result::eSuccess;
+                fence = created;
+            }
+            if (!ok) {
+                LOG_ERROR(Core_Vr, "No memory for the smooth turning menu: it is not shown");
+                device.destroyBuffer(buffer);
+                if (memory) {
+                    device.freeMemory(memory);
+                }
+                menu_failed = true;
+                return false;
+            }
+            menu_buffer = buffer;
+            menu_memory = memory;
+            menu_mapped = mapped;
+            menu_cmdbuf = cmdbuf;
+            menu_fence = fence;
+        }
+        if (menu_swapchain != XR_NULL_HANDLE) {
+            return true;
+        }
+        uint32_t count = 0;
+        xrEnumerateSwapchainFormats(session, 0, &count, nullptr);
+        std::vector<int64_t> formats(count);
+        xrEnumerateSwapchainFormats(session, count, &count, formats.data());
+        menu_format = vk::Format::eUndefined;
+        for (const vk::Format wanted : {vk::Format::eR8G8B8A8Srgb, vk::Format::eB8G8R8A8Srgb}) {
+            if (std::ranges::find(formats, static_cast<int64_t>(wanted)) != formats.end()) {
+                menu_format = wanted;
+                break;
+            }
+        }
+        if (menu_format == vk::Format::eUndefined) {
+            LOG_ERROR(Core_Vr, "No picture format for the smooth turning menu: it is not shown");
+            menu_failed = true;
+            return false;
+        }
+        XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                          XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        info.format = static_cast<int64_t>(menu_format);
+        info.sampleCount = 1;
+        info.width = MenuPanel::Width;
+        info.height = MenuPanel::Height;
+        info.faceCount = 1;
+        info.arraySize = 1;
+        info.mipCount = 1;
+        XrResult result;
+        {
+            std::scoped_lock lock{QueueMutex()};
+            result = xrCreateSwapchain(session, &info, &menu_swapchain);
+            if (XR_SUCCEEDED(result)) {
+                uint32_t image_count = 0;
+                xrEnumerateSwapchainImages(menu_swapchain, 0, &image_count, nullptr);
+                menu_images.assign(image_count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+                result = xrEnumerateSwapchainImages(
+                    menu_swapchain, image_count, &image_count,
+                    reinterpret_cast<XrSwapchainImageBaseHeader*>(menu_images.data()));
+            }
+        }
+        if (XR_FAILED(result)) {
+            LOG_ERROR(Core_Vr, "The headset's runtime gave no images for the smooth turning "
+                               "menu: {}", ResultText(instance, result));
+            DestroyMenuSwapchain();
+            menu_failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    void DestroyMenuSwapchain() {
+        if (menu_fence) {
+            (void)graphics.device.waitForFences(menu_fence, true, 1'000'000'000);
+        }
+        if (menu_swapchain != XR_NULL_HANDLE) {
+            std::scoped_lock lock{QueueMutex()};
+            xrDestroySwapchain(menu_swapchain);
+            menu_swapchain = XR_NULL_HANDLE;
+        }
+        menu_images.clear();
+        menu_uploaded = false;
+        menu_dirty = true;
+    }
+
+    /// Draws the menu and copies it into the next image of its swapchain.
+    void UploadMenu() {
+        if (!CreateMenuResources()) {
+            return;
+        }
+        const vk::Device device = graphics.device;
+        if (device.waitForFences(menu_fence, true, 1'000'000'000) != vk::Result::eSuccess) {
+            return;
+        }
+        const MenuPanel::State state{
+            .turn_percent = turn_percent,
+            .anti_aliasing = static_cast<MenuPanel::AntiAliasing>(
+                running_quality > 0 ? (dlaa_saved ? 1 : 0)
+                                    : std::clamp(Vulkan::FarpointDlss::Mode(), 0, 2)),
+            .dlss_mode = dlss_mode,
+            .sharpen_percent = sharpen_percent,
+            .selected = menu_row,
+            .restart_needed = RestartNeeded(),
+        };
+        MenuPanel::Draw(menu_pixels, state, menu_format == vk::Format::eB8G8R8A8Srgb);
+        std::memcpy(menu_mapped, menu_pixels.data(), menu_pixels.size());
+
+        uint32_t image_index = 0;
+        XrResult result;
+        {
+            std::scoped_lock lock{QueueMutex()};
+            XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            result = xrAcquireSwapchainImage(menu_swapchain, &acquire, &image_index);
+        }
+        if (XR_FAILED(result)) {
+            LOG_WARNING(Core_Vr, "Smooth turning menu: xrAcquireSwapchainImage {}",
+                        ResultText(instance, result));
+            return;
+        }
+        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wait.timeout = XR_INFINITE_DURATION;
+        result = xrWaitSwapchainImage(menu_swapchain, &wait);
+        const vk::Image target{menu_images[image_index].image};
+
+        constexpr vk::ImageSubresourceRange Color = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .levelCount = 1,
+            .layerCount = 1,
+        };
+        (void)menu_cmdbuf.reset();
+        (void)menu_cmdbuf.begin(vk::CommandBufferBeginInfo{
+            .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        });
+        // (All of it is drawn anew: what was in the image does not matter.)
+        const vk::ImageMemoryBarrier2 before{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target,
+            .subresourceRange = Color,
+        };
+        menu_cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &before,
+        });
+        menu_cmdbuf.copyBufferToImage(
+            menu_buffer, target, vk::ImageLayout::eTransferDstOptimal,
+            vk::BufferImageCopy{
+                .imageSubresource =
+                    {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .layerCount = 1,
+                    },
+                .imageExtent = {static_cast<u32>(MenuPanel::Width),
+                                static_cast<u32>(MenuPanel::Height), 1},
+            });
+        // The runtime wants its images back as colour attachments.
+        const vk::ImageMemoryBarrier2 after{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                             vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target,
+            .subresourceRange = Color,
+        };
+        menu_cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &after,
+        });
+        (void)menu_cmdbuf.end();
+        (void)device.resetFences(menu_fence);
+        bool submitted;
+        {
+            std::scoped_lock lock{QueueMutex()};
+            const vk::SubmitInfo submit_info = {
+                .commandBufferCount = 1,
+                .pCommandBuffers = &menu_cmdbuf,
+            };
+            submitted = graphics.queue.submit(submit_info, menu_fence) == vk::Result::eSuccess;
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            result = xrReleaseSwapchainImage(menu_swapchain, &release);
+        }
+        if (submitted && XR_SUCCEEDED(result)) {
+            menu_uploaded = true;
+            menu_dirty = false;
+        }
+    }
+
+    /// The menu as a layer, a metre before the eyes and a little below where they look, if it
+    /// is open and drawn.
+    bool FillMenu(XrCompositionLayerQuad& layer) const {
+        if (!menu_open || !menu_uploaded || menu_swapchain == XR_NULL_HANDLE ||
+            view_space == XR_NULL_HANDLE) {
+            return false;
+        }
+        layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        layer.space = view_space;
+        layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        layer.subImage.swapchain = menu_swapchain;
+        layer.subImage.imageRect = {{0, 0}, {MenuPanel::Width, MenuPanel::Height}};
+        layer.subImage.imageArrayIndex = 0;
+        layer.pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, -0.12f, -1.0f}};
+        layer.size = {0.56f, 0.56f * MenuPanel::Height / MenuPanel::Width};
+        return true;
+    }
+
     void DestroySwapchain() {
         if (swapchain != XR_NULL_HANDLE) {
             std::scoped_lock lock{QueueMutex()};
@@ -1561,6 +2207,7 @@ struct OpenXrHost::Impl {
             (void)graphics.device.waitForFences(fences, true, 1'000'000'000);
         }
         DestroySwapchain();
+        DestroyMenuSwapchain();
         if (instance != XR_NULL_HANDLE) {
             const auto destroy_hand_tracker =
                 GetFunction<PFN_xrDestroyHandTrackerEXT>(instance, "xrDestroyHandTrackerEXT");
@@ -1872,6 +2519,7 @@ struct OpenXrHost::Impl {
                 static_cast<XrTime>(std::clamp(predict_ms, 0.0f, 80.0f) * 1e6f);
             UpdateHead(pose_time);
             UpdateControllers(pose_time);
+            UpdateTurnMenu();
             AskAudioDevicesIfDue();
             UpdatePad(pose_time);
 
@@ -1896,7 +2544,9 @@ struct OpenXrHost::Impl {
             if (const s32 index = taken; index >= 0) {
                 const auto started = Clock::now();
                 bool blank = false;
+                Common::FarpointProbe::g_hmd_copy_active.store(true, std::memory_order_release);
                 const bool copied = CopyFrame(static_cast<u32>(index), blank);
+                Common::FarpointProbe::g_hmd_copy_active.store(false, std::memory_order_release);
                 copy_time += std::chrono::duration<double>(Clock::now() - started).count();
                 std::scoped_lock lock{slot_mutex};
                 Slot& slot = slots[index];
@@ -1906,6 +2556,7 @@ struct OpenXrHost::Impl {
                     shown_height = slot.height;
                     have_frame = true;
                     ++copied_frames;
+                    Common::FarpointProbe::g_hmd_copies.fetch_add(1, std::memory_order_release);
                 } else if (blank) {
                     if (have_frame) {
                         LOG_INFO(Core_Vr, "The title shows nothing: neither does the headset");
@@ -1921,13 +2572,18 @@ struct OpenXrHost::Impl {
             XrCompositionLayerProjectionView views[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                       {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
             XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-            const XrCompositionLayerBaseHeader* layers[1]{};
+            XrCompositionLayerQuad menu_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
+            const XrCompositionLayerBaseHeader* layers[2]{};
             uint32_t layer_count = 0;
             if (frame_state.shouldRender == XR_TRUE && have_frame &&
                 swapchain != XR_NULL_HANDLE) {
                 FillProjection(views, projection);
                 layers[layer_count++] =
                     reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+            }
+            if (frame_state.shouldRender == XR_TRUE && FillMenu(menu_layer)) {
+                layers[layer_count++] =
+                    reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menu_layer);
             }
 
             XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};

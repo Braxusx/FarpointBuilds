@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <string_view>
 #include <magic_enum/magic_enum.hpp>
 
 #include "common/alignment.h"
@@ -111,6 +114,13 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
     });
 }
 
+void BufferCache::DiscardMemory(VAddr device_addr, u64 size) {
+    // The range is being unmapped: nothing can read it again, so what the GPU wrote there
+    // need not be fetched. Fetching it waits for the GPU, which cost a frame or more each
+    // time a title released a large block (Farpoint returns 128 MiB pools in bursts).
+    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, true);
+}
+
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
     const auto flush_request = [this, device_addr, size, is_write] {
         const u32 first_block = device_addr >> block_shift;
@@ -164,16 +174,21 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
     for (auto& copy : copies) {
+        if (copy.size >= 4096) {
+            NoteGpuCopy(arena_base + copy.srcOffset, device_addr, copy.size, 64);
+        }
         copy.dstOffset += download.offset;
     }
     static const bool timing = std::getenv("SHADPS4_GPU_WAIT_TIMING") != nullptr;
     const auto start = timing ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
+    const auto probe_start = Common::FarpointProbe::Clock::now();
     runtime.CopyBuffer(arena, download.buffer, copies);
     {
         const Common::SlowOperation timing{"BufferCache::DownloadGpuWait"};
         scheduler.Finish();
     }
+    Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::BufferReadback, probe_start);
 
     const Common::SlowOperation copy_timing{"BufferCache::DownloadWriteback"};
     download.buffer->Invalidate(download.offset, download.size);
@@ -209,10 +224,65 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer) {
+    // A read of memory holding a single-pixel render target that stays on the GPU: the buffer
+    // gets the pixel copied in on the GPU, after any CPU-side data is uploaded.
+    if (!is_written && texture_cache.HasGpuPixels()) {
+        bool overlaps = false;
+        texture_cache.ForEachGpuPixel(device_addr, size,
+                                      [&](TextureCache::GpuPixel&) { overlaps = true; });
+        if (overlaps) {
+            Common::FarpointProbe::AddPixelRead();
+            const u64 first_block = device_addr >> block_shift;
+            const u64 last_block = (device_addr + size - 1) >> block_shift;
+            const auto* arena = GetArena(first_block, last_block);
+            EnsureResident(arena, first_block, last_block);
+            SynchronizeMemory(arena, device_addr, size, false, is_texel_buffer);
+            texture_cache.ForEachGpuPixel(device_addr, size, [&](TextureCache::GpuPixel& kept) {
+                using Common::FarpointProbe::PixelOutcome;
+                const VAddr address = kept.address;
+                if (address < device_addr || address + kept.bytes > device_addr + size) {
+                    Common::FarpointProbe::AddPixelOutcome(PixelOutcome::Outside, 0);
+                    return;
+                }
+                if (!kept.image_id) {
+                    Common::FarpointProbe::AddPixelOutcome(PixelOutcome::NoImage, 0);
+                    return;
+                }
+                // the image last rendered at this address (the page table may no longer list it
+                // there: on 4 Dec a lookup by address stopped finding it after a minute)
+                Image* pixel = &texture_cache.GetImage(kept.image_id);
+                const u32 flags = static_cast<u32>(pixel->flags);
+                if (False(pixel->flags & ImageFlagBits::GpuModified) ||
+                    True(pixel->flags & ImageFlagBits::GpuDirty)) {
+                    // the buffer cache or guest memory holds the newer data
+                    Common::FarpointProbe::AddPixelOutcome(PixelOutcome::NotNewer, flags);
+                    return;
+                }
+                // the pixel itself, straight into the buffer where the guest expects it
+                const vk::BufferImageCopy copy = {
+                    .bufferOffset = arena->Offset(address),
+                    .bufferRowLength = 0,
+                    .bufferImageHeight = 0,
+                    .imageSubresource{
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                    .imageOffset = {0, 0, 0},
+                    .imageExtent = {1, 1, 1},
+                };
+                runtime.DownloadImage(pixel, arena, std::span{&copy, 1});
+                Common::FarpointProbe::AddPixelOutcome(PixelOutcome::Copied, flags);
+            });
+            return {arena, arena->Offset(device_addr)};
+        }
+    }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
+        Common::FarpointProbe::AddBackingRead(1, device_addr, size, false, is_texel_buffer);
         stream_buffer.Commit();
         return {&stream_buffer, offset};
     }
@@ -234,6 +304,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
     memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+    Common::FarpointProbe::AddBackingRead(2, device_addr, size, false, false);
     staging.Flush();
     return {staging.buffer, staging.offset};
 }
@@ -371,6 +442,27 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
 }
 
+} // namespace VideoCore
+
+namespace Common {
+// How a shader's read of a colour fast-clear mask is answered: 1 as "all drawn", 0 with what
+// the memory holds (the older behaviour, with a warning). SHADPS4_CMASK_READS=raw starts at 0;
+// Farpoint's Ctrl+Shift+M switches it while running (see vr_tracker.cpp).
+std::atomic<int> g_cmask_fill{-1};
+} // namespace Common
+
+namespace VideoCore {
+
+static int CmaskFill() {
+    int mode = Common::g_cmask_fill.load(std::memory_order_relaxed);
+    if (mode < 0) {
+        const char* value = std::getenv("SHADPS4_CMASK_READS");
+        mode = value != nullptr && std::string_view{value} == "raw" ? 0 : 1;
+        Common::g_cmask_fill.store(mode, std::memory_order_relaxed);
+    }
+    return mode;
+}
+
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
                                     bool is_written, bool is_texel_buffer) {
     boost::container::small_vector<vk::BufferCopy, 4> copies;
@@ -383,6 +475,8 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         for (auto& copy : copies) {
             memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
+            Common::FarpointProbe::AddBackingRead(3, copy.dstOffset, copy.size, is_written,
+                                                  is_texel_buffer);
             copy.srcOffset += staging.offset;
             copy.dstOffset -= arena->cpu_addr;
         }
@@ -397,9 +491,43 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
 
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
     if (auto type = texture_cache.IsMeta(device_addr)) {
+        // The constants below stand in for metadata the emulator does not keep. They are
+        // written over the GPU-side copy of this memory only, so that memory and its GPU-side
+        // copy now differ. Unless the range is marked as changed by the CPU afterwards, the
+        // constant stays there as if it were the memory's content, and anything that later
+        // reads the GPU-side copy of this range takes it (Farpoint: texture memory once used
+        // for a depth buffer's metadata; the title's GPU copies of texture levels then spread
+        // 0x0000000F over the smaller levels of its lightmaps, giving dark, dotted patches).
+        // SHADPS4_META_FILL_STICKY=1 restores the old behaviour.
+        static const bool sticky = [] {
+            const char* value = std::getenv("SHADPS4_META_FILL_STICKY");
+            return value != nullptr && value[0] == '1';
+        }();
         if (*type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
+            if (!sticky && !IsRegionGpuModified(device_addr, size)) {
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            }
+            return true;
+        } else if (*type == TextureCache::MetaType::CMask && CmaskFill() != 0) {
+            // A shader reads a colour target's fast-clear mask (four bits a tile, one for each
+            // quarter that has been drawn to since the clear). Clears are carried out at once
+            // here and no mask is kept, so what was in that memory was whatever the title last
+            // left there. The reader is told every tile has been drawn to: "take the colour
+            // from the target", which is always right here.
+            static constexpr u32 CmaskAllDrawn = 0xffffffff;
+            runtime.FillBuffer(arena, arena->Offset(device_addr), size, CmaskAllDrawn);
+            if (!sticky && !IsRegionGpuModified(device_addr, size)) {
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            }
+            static std::atomic<u32> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_INFO(Render_Vulkan,
+                         "A shader reads a colour fast-clear mask at {:#x}, {} bytes: answered "
+                         "as all drawn",
+                         device_addr, size);
+            }
             return true;
         } else {
             using Clock = std::chrono::steady_clock;
@@ -424,7 +552,11 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     ASSERT_MSG(device_addr == image.info.guest_address,
                "Texel buffer aliases image subresources {:x} : {:x}", device_addr,
                image.info.guest_address);
-    const u64 arena_offset = arena->Offset(device_addr);
+    return CopyImageToArena(arena, image);
+}
+
+bool BufferCache::CopyImageToArena(const Buffer* arena, Image& image) {
+    const u64 arena_offset = arena->Offset(image.info.guest_address);
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
     for (u32 mip = 0; mip < image.info.resources.levels; mip++) {
         const auto& mip_info = image.info.mips_layout[mip];

@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <thread>
 #include <utility>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/error.h"
+#include "common/farpoint_probe.h"
 #include "common/multi_level_page_table.h"
 #include "common/signal_context.h"
 #include "common/thread.h"
@@ -22,6 +26,7 @@
 #include "common/adaptive_mutex.h"
 #else
 #include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 #ifdef __linux__
@@ -439,7 +444,30 @@ struct SignalImpl : public PageManager::Impl {
         if (Common::IsWriteError(context)) {
             return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
         } else {
-            return rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            if (!Common::FarpointProbe::Enabled()) {
+                return rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            }
+            const auto start = Common::FarpointProbe::Clock::now();
+            const bool handled = rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            if (handled) {
+                const auto rip = reinterpret_cast<u64>(Common::GetRip(context));
+                u64 stack_hint = 0;
+#ifdef _WIN32
+                // first eboot code address on the guest stack: usually the caller of the read
+                const u64 base = MemoryPatcher::g_eboot_address;
+                const u64 end = base + MemoryPatcher::g_eboot_image_size;
+                const auto* rsp = reinterpret_cast<const u64*>(
+                    static_cast<EXCEPTION_POINTERS*>(context)->ContextRecord->Rsp);
+                for (int i = 0; base != 0 && i < 32; ++i) {
+                    if (rsp[i] > base && rsp[i] < end && rsp[i] != rip) {
+                        stack_hint = rsp[i];
+                        break;
+                    }
+                }
+#endif
+                Common::FarpointProbe::AddGuestReadFault(rip, stack_hint, addr, start);
+            }
+            return handled;
         }
         return false;
     }
@@ -483,3 +511,184 @@ void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bou
 }
 
 } // namespace VideoCore
+
+// Farpoint probe read watch (see common/farpoint_probe.h).
+namespace Common::FarpointProbe {
+
+#ifdef _WIN32
+namespace {
+
+std::array<u64, 4> g_watch_vas{};
+int g_watch_count = 0;
+
+LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP ||
+        g_watch_state.load(std::memory_order_relaxed) != 1) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    auto* context = info->ContextRecord;
+    const u64 slots = context->Dr6 & 0xF;
+    if (slots == 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (slots & (1ull << i)) {
+            g_watch_slot_hits[i].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    // A data breakpoint stops after the access: Rip is the instruction after the one that did it.
+    RecordWatchHit(context->Rip, GetCurrentThreadId());
+    context->Dr6 = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void ApplyToAllThreads(bool arm) {
+    const DWORD self = GetCurrentThreadId();
+    const DWORD process = GetCurrentProcessId();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    THREADENTRY32 entry{.dwSize = sizeof(THREADENTRY32)};
+    for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != process || entry.th32ThreadID == self) {
+            continue;
+        }
+        HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
+                                   FALSE, entry.th32ThreadID);
+        if (thread == nullptr) {
+            continue;
+        }
+        if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(thread, &context)) {
+                DWORD64* const dr[4] = {&context.Dr0, &context.Dr1, &context.Dr2, &context.Dr3};
+                for (int i = 0; i < g_watch_count; ++i) {
+                    // slot i: local enable, read or write (RW = 11), 8 bytes (LEN = 10)
+                    const DWORD64 bits = (1ull << (2 * i)) | (3ull << (16 + 4 * i)) |
+                                         (2ull << (18 + 4 * i));
+                    const DWORD64 mask = (3ull << (2 * i)) | (15ull << (16 + 4 * i));
+                    if (arm) {
+                        *dr[i] = g_watch_vas[i];
+                        context.Dr7 = (context.Dr7 & ~mask) | bits;
+                    } else if (*dr[i] == g_watch_vas[i]) {
+                        *dr[i] = 0;
+                        context.Dr7 &= ~mask;
+                    }
+                }
+                SetThreadContext(thread, &context);
+            }
+            ResumeThread(thread);
+        }
+        CloseHandle(thread);
+    }
+    CloseHandle(snapshot);
+}
+
+// Every virtual address that maps the same physical (direct) memory as address: a PS4 title can
+// map GPU memory twice, writing through one mapping and reading through another.
+void FindAliases(u64 address) {
+    g_watch_vas[0] = address & ~7ull;
+    g_watch_count = 1;
+    auto* memory = Core::Memory::Instance();
+    Libraries::Kernel::OrbisVirtualQueryInfo info{};
+    if (memory->VirtualQuery(address, 0, &info) != 0 || !info.is_direct) {
+        LOG_INFO(Render_Vulkan, "Probe watch: {:#x} is not in a direct mapping ({:#x}-{:#x})",
+                 address, info.start, info.end);
+        return;
+    }
+    const u64 phys = info.offset + (address - info.start);
+    LOG_INFO(Render_Vulkan,
+             "Probe watch: {:#x} is direct memory at physical {:#x} (mapping {:#x}-{:#x}, "
+             "type {})",
+             address, phys, info.start, info.end, info.memory_type);
+    u64 cursor = 0;
+    for (int guard = 0; guard < 100000; ++guard) {
+        Libraries::Kernel::OrbisVirtualQueryInfo next{};
+        if (memory->VirtualQuery(cursor, 1, &next) != 0 || next.end <= cursor) {
+            break;
+        }
+        cursor = next.end;
+        if (!next.is_direct || next.start == info.start) {
+            continue;
+        }
+        const u64 size = next.end - next.start;
+        if (phys >= next.offset && phys < next.offset + size) {
+            const u64 alias = (next.start + (phys - next.offset)) & ~7ull;
+            LOG_INFO(Render_Vulkan,
+                     "Probe watch: alias of {:#x} at {:#x} (mapping {:#x}-{:#x}, protection "
+                     "{:#x}, type {})",
+                     address, alias, next.start, next.end, next.protection, next.memory_type);
+            if (g_watch_count < 4) {
+                g_watch_vas[g_watch_count++] = alias;
+            }
+        }
+    }
+}
+
+} // namespace
+
+void StartReadWatch(u64 address) {
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleW(nullptr));
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        reinterpret_cast<const u8*>(dos) + dos->e_lfanew);
+    g_host_base = reinterpret_cast<u64>(dos);
+    g_host_size = nt->OptionalHeader.SizeOfImage;
+    FindAliases(address);
+    for (int i = 0; i < g_watch_count; ++i) {
+        g_watch_slot_address[i].store(g_watch_vas[i]);
+    }
+    AddVectoredExceptionHandler(1, WatchHandler);
+    std::thread([] {
+        Common::SetCurrentThreadName("FarpointProbeWatch");
+        // threads keep being created, so the watch is re-applied every 2 seconds for 2 minutes
+        for (int i = 0; i < 60; ++i) {
+            ApplyToAllThreads(true);
+            if (i == 1) {
+                // self-test: one read of each watched address from a thread armed in the last pass
+                std::thread([] {
+                    Common::SetCurrentThreadName("FarpointProbeSelfTest");
+                    std::this_thread::sleep_for(std::chrono::seconds{3});
+                    u64 sum = 0;
+                    for (int k = 0; k < g_watch_count; ++k) {
+                        sum += *reinterpret_cast<volatile const u64*>(g_watch_vas[k]);
+                    }
+                    g_watch_selftest.store(sum | 1);
+                }).detach();
+            }
+            std::this_thread::sleep_for(std::chrono::seconds{2});
+        }
+        g_watch_state.store(2);
+        ApplyToAllThreads(false);
+        LOG_INFO(Render_Vulkan, "Probe watch: finished, {} accesses in total",
+                 g_watch_total.load());
+    }).detach();
+}
+
+std::string ThreadNameOf(u32 tid) {
+    std::string result = fmt::format("thread {}", tid);
+    HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    if (thread == nullptr) {
+        return result;
+    }
+    PWSTR name{};
+    if (SUCCEEDED(GetThreadDescription(thread, &name)) && name != nullptr && name[0] != 0) {
+        char buffer[128]{};
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, buffer, sizeof(buffer) - 1, nullptr, nullptr);
+        result = fmt::format("{} ({})", buffer, tid);
+    }
+    if (name != nullptr) {
+        LocalFree(name);
+    }
+    CloseHandle(thread);
+    return result;
+}
+#else
+void StartReadWatch(u64) {}
+std::string ThreadNameOf(u32 tid) {
+    return fmt::format("thread {}", tid);
+}
+#endif
+
+} // namespace Common::FarpointProbe

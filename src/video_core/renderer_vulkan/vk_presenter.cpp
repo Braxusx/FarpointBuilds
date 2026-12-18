@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/farpoint_probe.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
@@ -825,6 +826,24 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                                      u32& eye_height, bool packed_stereo,
                                      const std::optional<std::array<AmdGpu::Image, 2>>& overlay_textures,
                                      const std::array<std::array<float, 4>, 2>& overlay_uv) {
+    // Frame brake: before composing this headset frame, wait until the GPU has finished the
+    // previous one. Without any wait the title queues GPU work faster than the GPU and the
+    // headset's own copy can keep up (4 Dec: 58 frames a second delivered, 20 shown, 30-50 ms
+    // to hand each one over); the per-frame readback wait used to hide that. One frame in
+    // flight keeps CPU and GPU overlapping. SHADPS4_HMD_FRAME_BRAKE=0 turns it off.
+    static const bool frame_brake = [] {
+        const char* value = std::getenv("SHADPS4_HMD_FRAME_BRAKE");
+        const bool on = value != nullptr && value[0] == '1';
+        LOG_INFO(Render_Vulkan, "Headset frame brake (wait for the previous frame): {}", on);
+        return on;
+    }();
+    static u64 previous_hmd_tick = 0;
+    if (frame_brake && previous_hmd_tick != 0 && !draw_scheduler.IsFree(previous_hmd_tick)) {
+        const auto brake_start = Common::FarpointProbe::Clock::now();
+        draw_scheduler.Wait(previous_hmd_tick);
+        Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::FrameBrake, brake_start);
+    }
+
     // The guest hands the eyes over as plain textures; they were rendered as color targets, so
     // the cache already holds their contents.
     std::array<VideoCore::TextureCache::ImageDesc, 2> descs;
@@ -860,9 +879,39 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
     }
     ++logged_frames;
 
+    // Farpoint, DLSS upscaling: the game drew this frame smaller, and full-size pictures of both
+    // eyes were made for it (see FarpointDlss); they are shown in place of the game's.
+    const auto upscaled =
+        packed_stereo ? rasterizer->FarpointUpscaled(eye_textures[0].Address()) : std::nullopt;
+    const bool packed = packed_stereo && !upscaled;
     const auto& left_info = texture_cache.GetImage(image_ids[0]).info;
-    eye_width = packed_stereo ? left_info.size.width / 2 : left_info.size.width;
-    eye_height = left_info.size.height;
+    eye_width = upscaled ? upscaled->width
+                         : (packed_stereo ? left_info.size.width / 2 : left_info.size.width);
+    eye_height = upscaled ? upscaled->height : left_info.size.height;
+    // While the game draws smaller without full-size pictures for the frame (DLSS starting, a
+    // change of mode), its picture is scaled up to the full size: the headset's swapchain keeps
+    // one size throughout.
+    if (const auto [full_width, full_height] = FarpointDlss::OutputSize();
+        packed_stereo && !upscaled && full_width != 0 && eye_width < full_width) {
+        eye_width = full_width;
+        eye_height = full_height;
+    }
+    if (FarpointDlss::UpscaleRatio() > 0.0f) {
+        static u32 pairs = 0;
+        static u32 scaled = 0;
+        static auto period = std::chrono::steady_clock::now();
+        ++(upscaled ? pairs : scaled);
+        if (const auto now = std::chrono::steady_clock::now();
+            now - period >= std::chrono::seconds{10}) {
+            period = now;
+            LOG_INFO(Render_Vulkan,
+                     "Farpoint DLSS upscaling: in the last 10 s {} headset frames from DLSS, {} "
+                     "from the game's smaller picture scaled up; {}x{} an eye",
+                     pairs, scaled, eye_width, eye_height);
+            pairs = 0;
+            scaled = 0;
+        }
+    }
 
     // With a VR host attached the frame goes into one of its buffers instead of the window. A
     // headset of the machine's own gets a frame of its own next to the window's: the eyes'
@@ -978,7 +1027,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
         auto& image = texture_cache.GetImage(image_ids[eye]);
         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
-        eye_views[eye] = *image.FindView(view_info).image_view;
+        eye_views[eye] = upscaled ? upscaled->views[eye] : *image.FindView(view_info).image_view;
     }
     std::array<vk::ImageView, 2> overlay_views{};
     if (overlay_textures) {
@@ -1002,7 +1051,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                     .offset{.x = static_cast<s32>(eye * half_width), .y = 0},
                     .extent{.width = half_width, .height = target.height},
                 },
-                .source_uv = Core::Vr::EyeSourceUv(packed_stereo, eye),
+                .source_uv = Core::Vr::EyeSourceUv(packed, eye),
             };
         }
         return regions;
@@ -1043,7 +1092,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                                     .y = clip.offset.y},
                             .extent{.width = region.clip_width, .height = clip.extent.height},
                         },
-                    .source_uv = Core::Vr::EyeSourceUv(packed_stereo, eye),
+                    .source_uv = Core::Vr::EyeSourceUv(packed, eye),
                 };
             };
             const std::array regions{region_for(0), region_for(1)};
@@ -1057,7 +1106,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                                                        .area = content,
                                                        .clip = clip,
                                                        .source_uv =
-                                                           Core::Vr::EyeSourceUv(packed_stereo, 0)},
+                                                           Core::Vr::EyeSourceUv(packed, 0)},
             };
             pp_pass.Render(cmdbuf, regions, *frame, hmd_settings);
         } else {
@@ -1096,6 +1145,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
             target->ready_tick = draw_scheduler.CurrentTick();
         }
     }
+    previous_hmd_tick = draw_scheduler.CurrentTick();
     SubmitInfo info{};
     draw_scheduler.Flush(info);
     return {.shown = frame, .exported = local};
